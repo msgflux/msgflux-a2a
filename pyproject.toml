@@ -1,0 +1,115 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "msgflux-a2a"
+dynamic = ["version"]
+description = "Agent2Agent (A2A) protocol integration for msgflux"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "msgflux", email = "vilson@msgflux.com" },
+]
+dependencies = [
+    "msgflux>=1.0.0rc4",
+]
+
+[project.entry-points."msgflux.service_extensions"]
+a2a = "msgflux_a2a.extension:A2AExtension"
+
+[project.urls]
+Homepage = "https://github.com/msgflux/msgflux-a2a"
+Repository = "https://github.com/msgflux/msgflux-a2a"
+
+[tool.hatch.version]
+path = "src/msgflux_a2a/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/msgflux_a2a"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.1",
+    "pytest-asyncio>=1.1.0",
+    "ruff==0.15.16",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+  "A",
+  "ARG",
+  "B",
+  "C",
+  "D",
+  "DTZ",
+  "E",
+  "EM",
+  "F",
+  "FBT",
+  "I",
+  "ICN",
+  "ISC",
+  "N",
+  "PLC",
+  "PLE",
+  "PLR",
+  "PLW",
+  "Q",
+  "RUF",
+  "S",
+  "T",
+  "TID",
+  "UP",
+  "W",
+  "YTT",
+]
+ignore = [
+  "D100",
+  "D101",
+  "D102",
+  "D103",
+  "D104",
+  "D105",
+  "D107",
+  "D203",
+  "D205",
+  "D213",
+  "D401",
+  "D413",
+  "D417",
+  "EM101",
+  "EM102",
+  "FBT003",
+  "PLR0911",
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "PLR2004",
+  "RUF012",
+  "UP006",
+  "UP007",
+  "UP035",
+]
+unfixable = ["F401"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*" = [
+  "ARG",
+  "D",
+  "E501",
+  "FBT",
+  "PLC0415",
+  "PLR2004",
+  "S101",
+  "S105",
+  "S106",
+]

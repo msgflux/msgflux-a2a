@@ -1,0 +1,105 @@
+# msgflux-a2a
+
+Agent2Agent (A2A) protocol integration for
+[msgflux](https://github.com/msgflux/msgflux).
+
+The package is an optional service extension and client for msgflux. It
+implements A2A 1.0 JSON-RPC over HTTP/SSE using `msgspec` and `httpx2` (already
+dependencies of msgflux); it does not require the A2A SDK, Pydantic, protobuf,
+or an external HTTP framework.
+
+## Install
+
+```bash
+uv add msgflux-a2a
+```
+
+During development against a local msgflux checkout, install that checkout
+editable before installing this package:
+
+```bash
+uv pip install -e "../msgflux[service]"
+uv pip install -e .
+```
+
+The service extension API used here is available on the current msgflux `main`
+until the next release includes it.
+
+## Expose a msgflux Agent as an A2A Server
+
+The package registers the `a2a` service extension through the
+`msgflux.service_extensions` entry point. Installing it does not expose any
+endpoint; select it explicitly in the local service configuration:
+
+```toml
+[service_extensions.a2a]
+options = { agent_id = "main", store_path = "~/.msgflux/runtime/a2a.sqlite3" }
+```
+
+Or attach it programmatically to an existing `AgentService` HTTP app:
+
+```python
+from msgflux.runtime.service.http import create_service_app
+from msgflux_a2a import A2AExtension
+
+app = create_service_app(
+    service,
+    token="secret",
+    extensions=[
+        A2AExtension(
+            agent_id="main",
+            description="My msgflux agent",
+            version="0.1.0",
+            store_path="/tmp/a2a.sqlite3",
+        )
+    ],
+)
+```
+
+The extension exposes:
+
+- `GET /.well-known/agent-card.json` — Agent Card with JSONRPC 1.0 interface.
+- `POST /a2a` — A2A JSON-RPC methods: `SendMessage`,
+  `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`,
+  `SubscribeToTask`.
+- SSE responses for streaming methods.
+
+Extension routes inherit the service's bearer authentication. The current
+version supports text parts only; file/raw/data parts return
+`ContentTypeNotSupportedError` (`-32005`). Continuing an existing non-terminal
+task is not supported yet; follow-up requests with the same `contextId` and no
+`taskId` create a new task in the same msgflux thread.
+
+## Client and Tool
+
+```python
+from msgflux_a2a import A2AClient
+
+async with await A2AClient.discover(
+    "http://127.0.0.1:8765",
+    token="secret",
+) as client:
+    card = await client.get_agent_card()
+    task = await client.send_message("Explain this project briefly")
+    print(task.status.state)
+```
+
+For msgflux Agents, `A2AAgent` is a plain callable tool:
+
+```python
+import msgflux as mf
+import msgflux.nn as nn
+from msgflux_a2a import A2AAgent
+
+class Coordinator(nn.Agent):
+    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    tools = [A2AAgent("http://127.0.0.1:8765", token="secret")]
+```
+
+## Current Scope
+
+- A2A 1.0 JSON-RPC transport and Agent Card discovery.
+- Text messages, task snapshots, streaming artifact/status updates, listing,
+  cancellation, and task subscription.
+- No push notifications, extended Agent Card, REST/gRPC bindings, or A2A 0.3
+  compatibility yet.

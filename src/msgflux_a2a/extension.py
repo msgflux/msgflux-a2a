@@ -1,0 +1,771 @@
+"""A2A service extension for msgflux AgentService HTTP hosts."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+import msgspec
+from msgflux.runtime.service import (
+    ServiceBusyError,
+    ServiceConflictError,
+    ServiceRecoveryRequiredError,
+)
+from msgflux.runtime.service.extensions import ServiceExtension
+from msgflux.runtime.service.http import EventStream, Response
+
+from msgflux_a2a.codec import (
+    JsonRpcRequest,
+    encode_json,
+    rpc_error,
+    rpc_result,
+    sse_frame,
+)
+from msgflux_a2a.errors import (
+    CONTENT_TYPE_NOT_SUPPORTED,
+    EXTENDED_AGENT_CARD_NOT_CONFIGURED,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PUSH_NOTIFICATION_NOT_SUPPORTED,
+    TASK_NOT_CANCELABLE,
+    TASK_NOT_FOUND,
+    UNSUPPORTED_OPERATION,
+    A2AError,
+)
+from msgflux_a2a.store import SQLiteTaskStore, TaskRecord
+from msgflux_a2a.types import (
+    A2A_VERSION,
+    AGENT_CARD_WELL_KNOWN_PATH,
+    TERMINAL_TASK_STATES,
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Artifact,
+    CancelTaskRequest,
+    GetTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
+    Message,
+    Role,
+    SendMessageRequest,
+    SendMessageResponse,
+    StreamResponse,
+    SubscribeToTaskRequest,
+    Task,
+    TaskArtifactUpdateEvent,
+    TaskState,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+    get_message_text,
+    new_text_message,
+    new_text_part,
+    wire,
+)
+
+logger = logging.getLogger(__name__)
+
+_STATE_MAP = {
+    "accepted": TaskState.SUBMITTED,
+    "running": TaskState.WORKING,
+    "completed": TaskState.COMPLETED,
+    "failed": TaskState.FAILED,
+    "interrupted": TaskState.CANCELED,
+    "paused": TaskState.INPUT_REQUIRED,
+}
+_STATE_MAP.update({value: value for value in _STATE_MAP.values()})
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
+    try:
+        return msgspec.convert(params or {}, type=type_, strict=False)
+    except (msgspec.ValidationError, TypeError, ValueError) as error:
+        raise A2AError(INVALID_PARAMS, str(error)) from error
+
+
+def _service_error(error: Exception) -> A2AError:
+    if isinstance(error, (ServiceConflictError, ValueError)):
+        return A2AError(INVALID_PARAMS, str(error))
+    if isinstance(error, ServiceBusyError):
+        return A2AError(INTERNAL_ERROR, str(error))
+    if isinstance(error, ServiceRecoveryRequiredError):
+        return A2AError(INTERNAL_ERROR, str(error))
+    return A2AError(INTERNAL_ERROR, str(error))
+
+
+def _project_task(
+    task: Task,
+    *,
+    history_length: int | None = None,
+    include_artifacts: bool = True,
+) -> Task:
+    history = list(task.history)
+    if history_length is not None:
+        if history_length < 0:
+            raise A2AError(INVALID_PARAMS, "`history_length` must be non-negative")
+        history = history[-history_length:] if history_length else []
+    artifacts = list(task.artifacts) if include_artifacts else []
+    return Task(
+        id=task.id,
+        context_id=task.context_id,
+        status=task.status,
+        artifacts=artifacts,
+        history=history,
+        metadata=task.metadata,
+    )
+
+
+class _PreparedMessage(msgspec.Struct):
+    text: str
+    message: Message
+    context_id: str
+    task_id: str
+    request_id: str
+    thread_id: str
+    existing: TaskRecord | None = None
+
+
+class A2AExtension(ServiceExtension):
+    """Expose one registered msgflux Agent through A2A 1.0 JSON-RPC/SSE.
+
+    The extension is opt-in through the msgflux service extension mechanism.
+    It supports text messages, synchronous SendMessage, streaming
+    SendStreamingMessage, GetTask, ListTasks, CancelTask, and SubscribeToTask.
+    """
+
+    def __init__(
+        self,
+        *,
+        agent_id: str | None = None,
+        rpc_path: str = "/a2a",
+        store_path: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        version: str = "0.1.0",
+        public_url: str | None = None,
+        skills: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.name = "a2a"
+        if not isinstance(rpc_path, str) or not rpc_path.startswith("/"):
+            raise ValueError("`rpc_path` must be an absolute path starting with '/'")
+        self.agent_id = agent_id
+        self.rpc_path = rpc_path
+        self.store_path = store_path
+        self.display_name = name
+        self.description = description
+        self.version = version
+        self.public_url = public_url
+        self.skills = skills
+        self.service = None
+        self._store: SQLiteTaskStore | None = None
+        self._closed = False
+
+    def on_register(self, service) -> None:
+        if self.agent_id is None:
+            self.agent_id = service.default_agent
+        if not self.agent_id:
+            raise ValueError("A2A extension requires `agent_id` or a default agent")
+        if self.agent_id not in service.agents():
+            raise ValueError(f"Unknown Agent {self.agent_id!r} for A2A extension")
+        self.service = service
+        self._store = SQLiteTaskStore(self.store_path or ":memory:")
+
+    async def on_startup(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._store is not None:
+            self._store.close()
+            self._store = None
+        self.service = None
+
+    def _thread_id(self, context_id: str) -> str:
+        return f"a2a:{context_id}"
+
+    def _store_instance(self) -> SQLiteTaskStore:
+        if self._store is None:
+            raise RuntimeError("A2A extension is not registered on an AgentService")
+        return self._store
+
+    def _build_card(self, headers: dict[bytes, bytes]) -> AgentCard:
+        if self.public_url:
+            base = self.public_url.rstrip("/")
+            rpc_url = base if base.endswith(self.rpc_path) else base + self.rpc_path
+        else:
+            host = headers.get(b"host", b"127.0.0.1").decode("latin-1")
+            proto = headers.get(b"x-forwarded-proto", b"http").decode("latin-1")
+            rpc_url = f"{proto}://{host}{self.rpc_path}"
+        name = self.display_name or self.agent_id or "msgflux-a2a"
+        description = self.description or f"msgflux Agent {self.agent_id}"
+        skills: list[AgentSkill] = []
+        if self.skills:
+            for skill in self.skills:
+                if isinstance(skill, AgentSkill):
+                    skills.append(skill)
+                else:
+                    skills.append(msgspec.convert(skill, type=AgentSkill, strict=False))
+        else:
+            skills.append(
+                AgentSkill(
+                    id=self.agent_id or "agent",
+                    name=name,
+                    description=description,
+                    tags=["msgflux"],
+                    input_modes=["text/plain"],
+                    output_modes=["text/plain"],
+                )
+            )
+        return AgentCard(
+            name=name,
+            description=description,
+            version=self.version,
+            supported_interfaces=[
+                AgentInterface(
+                    url=rpc_url,
+                    protocol_binding="JSONRPC",
+                    protocol_version=A2A_VERSION,
+                )
+            ],
+            capabilities=AgentCapabilities(
+                streaming=True,
+                push_notifications=False,
+                extended_agent_card=False,
+            ),
+            default_input_modes=["text/plain"],
+            default_output_modes=["text/plain"],
+            skills=skills,
+        )
+
+    def register_http(self, router) -> None:
+        @router.route("GET", AGENT_CARD_WELL_KNOWN_PATH)
+        async def agent_card(headers: dict) -> Response:
+            card = self._build_card(headers)
+            return Response(
+                encode_json(wire(card)),
+                headers=((b"cache-control", b"no-cache"),),
+            )
+
+        @router.route("POST", self.rpc_path)
+        async def rpc(data: JsonRpcRequest, headers: dict) -> Response | EventStream:
+            del headers
+            try:
+                return await self._dispatch_rpc(data)
+            except A2AError as error:
+                return Response(encode_json(rpc_error(data.id, error)))
+            except Exception:
+                logger.exception("A2A RPC handler failed")
+                return Response(
+                    encode_json(
+                        rpc_error(
+                            data.id,
+                            A2AError(INTERNAL_ERROR, "Internal error"),
+                        )
+                    )
+                )
+
+    async def _dispatch_rpc(  # noqa: C901
+        self, data: JsonRpcRequest
+    ) -> Response | EventStream:
+        if data.jsonrpc != "2.0":
+            raise A2AError(INVALID_REQUEST, "jsonrpc must be '2.0'")
+        method = data.method
+        params = data.params or {}
+        if method == "SendMessage":
+            prepared = self._prepare_send(params)
+            final: dict[str, Any] = {}
+            async for _event in self._execute_task(prepared, final):
+                pass
+            task = final["task"]
+            result = SendMessageResponse(task=task)
+            return Response(encode_json(rpc_result(data.id, result)))
+        if method == "SendStreamingMessage":
+            prepared = self._prepare_send(params)
+            return EventStream(self._stream_send_rpc(prepared, data.id))
+        if method == "GetTask":
+            request = _convert_params(params, GetTaskRequest)
+            record = self._store_instance().get(request.id)
+            if record is None:
+                raise A2AError(TASK_NOT_FOUND, f"Task {request.id!r} not found")
+            task = _project_task(record.task, history_length=request.history_length)
+            return Response(encode_json(rpc_result(data.id, task)))
+        if method == "ListTasks":
+            request = _convert_params(params, ListTasksRequest)
+            response = self._list_tasks(request)
+            return Response(encode_json(rpc_result(data.id, response)))
+        if method == "CancelTask":
+            request = _convert_params(params, CancelTaskRequest)
+            task = await self._cancel_task(request.id)
+            return Response(encode_json(rpc_result(data.id, task)))
+        if method == "SubscribeToTask":
+            request = _convert_params(params, SubscribeToTaskRequest)
+            record = self._store_instance().get(request.id)
+            if record is None:
+                raise A2AError(TASK_NOT_FOUND, f"Task {request.id!r} not found")
+            return EventStream(self._stream_subscribe_rpc(record, data.id))
+        if method in {
+            "CreateTaskPushNotificationConfig",
+            "GetTaskPushNotificationConfig",
+            "ListTaskPushNotificationConfigs",
+            "DeleteTaskPushNotificationConfig",
+        }:
+            raise A2AError(
+                PUSH_NOTIFICATION_NOT_SUPPORTED,
+                "Push notifications are not supported",
+            )
+        if method == "GetExtendedAgentCard":
+            raise A2AError(
+                EXTENDED_AGENT_CARD_NOT_CONFIGURED,
+                "Extended agent card is not configured",
+            )
+        raise A2AError(METHOD_NOT_FOUND, f"Unknown method {method!r}")
+
+    def _prepare_send(self, params: dict[str, Any]) -> _PreparedMessage:
+        request = _convert_params(params, SendMessageRequest)
+        message = request.message
+        if not message.parts:
+            raise A2AError(INVALID_PARAMS, "Message must contain at least one part")
+        for part in message.parts:
+            if part.raw is not None or part.url is not None or part.data is not None:
+                raise A2AError(
+                    CONTENT_TYPE_NOT_SUPPORTED,
+                    "Only text/plain parts are supported",
+                )
+        text = get_message_text(message)
+        if not text:
+            raise A2AError(INVALID_PARAMS, "Message must contain non-empty text")
+        context_id = message.context_id or uuid4().hex
+        request_id = message.message_id or uuid4().hex
+        thread_id = self._thread_id(context_id)
+        existing = None
+        if message.task_id:
+            record = self._store_instance().get(message.task_id)
+            if record is None:
+                raise A2AError(TASK_NOT_FOUND, f"Task {message.task_id!r} not found")
+            if record.task.status.state in TERMINAL_TASK_STATES:
+                raise A2AError(INVALID_PARAMS, "Task is already terminal")
+            raise A2AError(
+                UNSUPPORTED_OPERATION,
+                "Continuing an existing task is not supported yet",
+            )
+        existing = self._store_instance().get_by_request(thread_id, request_id)
+        task_id = message.task_id or uuid4().hex
+        if existing is not None:
+            task_id = existing.task.id
+        return _PreparedMessage(
+            text=text,
+            message=message,
+            context_id=context_id,
+            task_id=task_id,
+            request_id=request_id,
+            thread_id=thread_id,
+            existing=existing,
+        )
+
+    async def _ensure_thread(self, thread_id: str) -> None:
+        try:
+            await self.service.open_thread(self.agent_id, thread_id=thread_id)
+        except Exception as error:
+            raise _service_error(error) from error
+
+    async def _execute_task(
+        self,
+        prepared: _PreparedMessage,
+        final: dict[str, Any],
+    ) -> AsyncIterator[StreamResponse]:
+        if prepared.existing is not None:
+            record = prepared.existing
+            if record.task.status.state in TERMINAL_TASK_STATES:
+                final["task"] = record.task
+                yield StreamResponse(task=record.task)
+                return
+            async with self.service.watch(record.thread_id) as watcher:
+                watcher.release_snapshot()
+                yield StreamResponse(task=record.task)
+                async for event in self._follow_run(record, watcher, final):
+                    yield event
+            return
+        await self._ensure_thread(prepared.thread_id)
+        async with self.service.watch(prepared.thread_id) as watcher:
+            watcher.release_snapshot()
+            try:
+                receipt = await self.service.prompt(
+                    prepared.thread_id,
+                    prepared.text,
+                    request_id=prepared.request_id,
+                    run_id=prepared.task_id,
+                )
+            except Exception as error:
+                raise _service_error(error) from error
+            initial_task = Task(
+                id=prepared.task_id,
+                context_id=prepared.context_id,
+                status=TaskStatus(state=TaskState.WORKING, timestamp=_utc_now()),
+                history=[prepared.message],
+            )
+            record = self._store_instance().save(
+                initial_task,
+                thread_id=prepared.thread_id,
+                run_id=receipt.run_id,
+                request_id=prepared.request_id,
+            )
+            yield StreamResponse(task=initial_task)
+            async for event in self._follow_run(record, watcher, final):
+                yield event
+
+    async def _follow_run(  # noqa: C901
+        self,
+        record: TaskRecord,
+        watcher,
+        final: dict[str, Any],
+    ) -> AsyncIterator[StreamResponse]:
+        task = record.task
+        task_id = task.id
+        context_id = task.context_id
+        artifact_id = task.artifacts[0].artifact_id if task.artifacts else uuid4().hex
+        sent_chunks = 1 if task.artifacts else 0
+        output: str | None = None
+        accumulated = ""
+        terminal_type: str | None = None
+        last_chunk_sent = False
+        async for event in watcher:
+            if event.run_id != record.run_id:
+                continue
+            if event.type == "message.delta":
+                delta = event.data.get("delta")
+                if isinstance(delta, str) and delta:
+                    accumulated += delta
+                    yield StreamResponse(
+                        artifact_update=TaskArtifactUpdateEvent(
+                            task_id=task_id,
+                            context_id=context_id,
+                            artifact=Artifact(
+                                artifact_id=artifact_id,
+                                name="response",
+                                parts=[new_text_part(delta)],
+                            ),
+                            append=sent_chunks > 0,
+                            last_chunk=False,
+                        )
+                    )
+                    sent_chunks += 1
+            elif event.type == "message.end":
+                content = event.data.get("content")
+                if content is not None:
+                    if isinstance(content, str):
+                        output = content
+                    else:
+                        output = msgspec.json.encode(content).decode("utf-8")
+                    if sent_chunks == 0 and output:
+                        yield StreamResponse(
+                            artifact_update=TaskArtifactUpdateEvent(
+                                task_id=task_id,
+                                context_id=context_id,
+                                artifact=Artifact(
+                                    artifact_id=artifact_id,
+                                    name="response",
+                                    parts=[new_text_part(output)],
+                                ),
+                                append=False,
+                                last_chunk=True,
+                            )
+                        )
+                        sent_chunks = 1
+                        last_chunk_sent = True
+                    elif sent_chunks > 0 and not last_chunk_sent:
+                        yield StreamResponse(
+                            artifact_update=TaskArtifactUpdateEvent(
+                                task_id=task_id,
+                                context_id=context_id,
+                                artifact=Artifact(
+                                    artifact_id=artifact_id,
+                                    name="response",
+                                    parts=[],
+                                ),
+                                append=True,
+                                last_chunk=True,
+                            )
+                        )
+                        last_chunk_sent = True
+            elif event.type == "tool.start":
+                tool_name = event.data.get("tool_name") or event.data.get("name")
+                if tool_name:
+                    yield StreamResponse(
+                        status_update=TaskStatusUpdateEvent(
+                            task_id=task_id,
+                            context_id=context_id,
+                            status=TaskStatus(
+                                state=TaskState.WORKING,
+                                timestamp=_utc_now(),
+                            ),
+                            metadata={"tool": tool_name},
+                        )
+                    )
+            elif event.type in {
+                "run.end",
+                "run.error",
+                "run.paused",
+                "run.interrupted",
+            }:
+                terminal_type = event.type
+                break
+        receipt = None
+        try:
+            receipt = await self.service.wait(record.thread_id, record.request_id)
+        except Exception:
+            receipt = None
+        status = receipt.status if receipt is not None else None
+        if status is None:
+            status = {
+                "run.end": "completed",
+                "run.error": "failed",
+                "run.paused": "paused",
+                "run.interrupted": "interrupted",
+            }.get(terminal_type, "completed")
+        error = receipt.error if receipt is not None else None
+        if output is None and status == "completed":
+            try:
+                result = await self.service.run_result(record.thread_id, record.run_id)
+                output = result.output
+            except Exception:
+                output = None
+        if output is None and accumulated:
+            output = accumulated
+        state = _STATE_MAP.get(status, TaskState.WORKING)
+        status_message = None
+        history = list(task.history)
+        if state == TaskState.COMPLETED:
+            if output is not None:
+                history.append(
+                    new_text_message(
+                        output,
+                        role=Role.AGENT,
+                        context_id=context_id,
+                        task_id=task_id,
+                    )
+                )
+        else:
+            text = error or {
+                TaskState.FAILED: "Task failed",
+                TaskState.CANCELED: "Task canceled",
+                TaskState.INPUT_REQUIRED: "Input required",
+            }.get(state, "Task updated")
+            status_message = new_text_message(
+                text,
+                role=Role.AGENT,
+                context_id=context_id,
+                task_id=task_id,
+            )
+            history.append(status_message)
+        artifacts = (
+            [
+                Artifact(
+                    artifact_id=artifact_id,
+                    name="response",
+                    parts=[new_text_part(output)],
+                )
+            ]
+            if output is not None
+            else list(task.artifacts)
+        )
+        final_task = Task(
+            id=task_id,
+            context_id=context_id,
+            status=TaskStatus(
+                state=state,
+                message=status_message,
+                timestamp=_utc_now(),
+            ),
+            artifacts=artifacts,
+            history=history,
+            metadata=task.metadata,
+        )
+        self._store_instance().save(
+            final_task,
+            thread_id=record.thread_id,
+            run_id=record.run_id,
+            request_id=record.request_id,
+        )
+        final["task"] = final_task
+        if output is not None and sent_chunks == 0:
+            yield StreamResponse(
+                artifact_update=TaskArtifactUpdateEvent(
+                    task_id=task_id,
+                    context_id=context_id,
+                    artifact=Artifact(
+                        artifact_id=artifact_id,
+                        name="response",
+                        parts=[new_text_part(output)],
+                    ),
+                    append=False,
+                    last_chunk=True,
+                )
+            )
+        yield StreamResponse(
+            status_update=TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=context_id,
+                status=final_task.status,
+            )
+        )
+
+    async def _stream_send_rpc(
+        self,
+        prepared: _PreparedMessage,
+        request_id: str | int | None,
+    ) -> AsyncIterator[bytes]:
+        final: dict[str, Any] = {}
+        try:
+            async for event in self._execute_task(prepared, final):
+                yield sse_frame(rpc_result(request_id, event))
+        except A2AError as error:
+            yield sse_frame(rpc_error(request_id, error), event="error")
+        except Exception:
+            logger.exception("A2A streaming execution failed")
+            yield sse_frame(
+                rpc_error(request_id, A2AError(INTERNAL_ERROR, "Internal error")),
+                event="error",
+            )
+
+    async def _stream_subscribe_rpc(
+        self,
+        record: TaskRecord,
+        request_id: str | int | None,
+    ) -> AsyncIterator[bytes]:
+        if record.task.status.state in TERMINAL_TASK_STATES:
+            yield sse_frame(rpc_result(request_id, StreamResponse(task=record.task)))
+            return
+        final: dict[str, Any] = {}
+        try:
+            async with self.service.watch(record.thread_id) as watcher:
+                watcher.release_snapshot()
+                yield sse_frame(
+                    rpc_result(request_id, StreamResponse(task=record.task))
+                )
+                async for event in self._follow_run(record, watcher, final):
+                    yield sse_frame(rpc_result(request_id, event))
+        except A2AError as error:
+            yield sse_frame(rpc_error(request_id, error), event="error")
+        except Exception:
+            logger.exception("A2A subscribe stream failed")
+            yield sse_frame(
+                rpc_error(request_id, A2AError(INTERNAL_ERROR, "Internal error")),
+                event="error",
+            )
+
+    async def _cancel_task(self, task_id: str) -> Task:
+        record = self._store_instance().get(task_id)
+        if record is None:
+            raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
+        task = record.task
+        if task.status.state in TERMINAL_TASK_STATES:
+            raise A2AError(TASK_NOT_CANCELABLE, "Task cannot be canceled")
+        try:
+            interrupted = await self.service.interrupt(record.thread_id, record.run_id)
+        except Exception as error:
+            raise _service_error(error) from error
+        if not interrupted:
+            raise A2AError(TASK_NOT_CANCELABLE, "Task cannot be canceled")
+        receipt = None
+        try:
+            receipt = await self.service.wait(record.thread_id, record.request_id)
+        except Exception:
+            receipt = None
+        status = receipt.status if receipt is not None else "interrupted"
+        state = _STATE_MAP.get(status, TaskState.CANCELED)
+        if state not in TERMINAL_TASK_STATES:
+            state = TaskState.CANCELED
+        status_message = new_text_message(
+            "Task canceled",
+            role=Role.AGENT,
+            context_id=record.task.context_id,
+            task_id=task_id,
+        )
+        canceled = Task(
+            id=task_id,
+            context_id=task.context_id,
+            status=TaskStatus(
+                state=state,
+                message=status_message,
+                timestamp=_utc_now(),
+            ),
+            artifacts=task.artifacts,
+            history=[*task.history, status_message],
+            metadata=task.metadata,
+        )
+        self._store_instance().save(
+            canceled,
+            thread_id=record.thread_id,
+            run_id=record.run_id,
+            request_id=record.request_id,
+        )
+        return canceled
+
+    def _list_tasks(  # noqa: C901
+        self, request: ListTasksRequest
+    ) -> ListTasksResponse:
+        records = self._store_instance().list_records()
+        threshold = None
+        if request.status_timestamp_after:
+            try:
+                threshold = datetime.fromisoformat(
+                    request.status_timestamp_after.replace("Z", "+00:00")
+                ).timestamp()
+            except ValueError as error:
+                raise A2AError(
+                    INVALID_PARAMS,
+                    "`status_timestamp_after` must be an RFC 3339 timestamp",
+                ) from error
+        filtered = []
+        for record in records:
+            task = record.task
+            if request.context_id and task.context_id != request.context_id:
+                continue
+            if request.status and task.status.state != request.status:
+                continue
+            if threshold is not None and record.updated_at <= threshold:
+                continue
+            filtered.append(record)
+        page_size = request.page_size or 50
+        if page_size <= 0 or page_size > 100:
+            raise A2AError(INVALID_PARAMS, "`page_size` must be between 1 and 100")
+        offset = 0
+        if request.page_token:
+            try:
+                offset = int(request.page_token)
+            except ValueError as error:
+                raise A2AError(INVALID_PARAMS, "Invalid `page_token`") from error
+            if offset < 0:
+                raise A2AError(INVALID_PARAMS, "Invalid `page_token`")
+        page_records = filtered[offset : offset + page_size]
+        include_artifacts = bool(request.include_artifacts)
+        tasks = [
+            _project_task(
+                record.task,
+                history_length=request.history_length,
+                include_artifacts=include_artifacts,
+            )
+            for record in page_records
+        ]
+        next_offset = offset + len(page_records)
+        next_token = str(next_offset) if next_offset < len(filtered) else ""
+        return ListTasksResponse(
+            tasks=tasks,
+            next_page_token=next_token,
+            page_size=page_size,
+            total_size=len(filtered),
+        )
+
+
+__all__ = ["A2AExtension"]
