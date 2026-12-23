@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -37,10 +38,11 @@ from msgflux_a2a.errors import (
     UNSUPPORTED_OPERATION,
     A2AError,
 )
-from msgflux_a2a.store import SQLiteTaskStore, TaskRecord
+from msgflux_a2a.store import SQLiteTaskStore, TaskRecord, request_text_hash
 from msgflux_a2a.types import (
     A2A_VERSION,
     AGENT_CARD_WELL_KNOWN_PATH,
+    INTERRUPTED_TASK_STATES,
     TERMINAL_TASK_STATES,
     AgentCapabilities,
     AgentCard,
@@ -63,6 +65,7 @@ from msgflux_a2a.types import (
     TaskStatus,
     TaskStatusUpdateEvent,
     get_message_text,
+    get_task_text,
     new_text_message,
     new_text_part,
     wire,
@@ -79,6 +82,7 @@ _STATE_MAP = {
     "paused": TaskState.INPUT_REQUIRED,
 }
 _STATE_MAP.update({value: value for value in _STATE_MAP.values()})
+SETTLED_TASK_STATES = TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
 
 
 def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
@@ -163,6 +167,7 @@ class A2AExtension(ServiceExtension):
         self.skills = skills
         self.service = None
         self._store: SQLiteTaskStore | None = None
+        self._finalizers: dict[str, asyncio.Task[Task]] = {}
         self._closed = False
 
     def on_register(self, service) -> None:
@@ -174,6 +179,7 @@ class A2AExtension(ServiceExtension):
             raise ValueError(f"Unknown Agent {self.agent_id!r} for A2A extension")
         self.service = service
         self._store = SQLiteTaskStore(self.store_path or ":memory:")
+        self._finalizers = {}
 
     async def on_startup(self) -> None:
         return None
@@ -182,6 +188,12 @@ class A2AExtension(ServiceExtension):
         if self._closed:
             return
         self._closed = True
+        finalizers = tuple(self._finalizers.values())
+        self._finalizers.clear()
+        for finalizer in finalizers:
+            finalizer.cancel()
+        if finalizers:
+            await asyncio.gather(*finalizers, return_exceptions=True)
         if self._store is not None:
             self._store.close()
             self._store = None
@@ -194,6 +206,169 @@ class A2AExtension(ServiceExtension):
         if self._store is None:
             raise RuntimeError("A2A extension is not registered on an AgentService")
         return self._store
+
+    async def _read_receipt(self, record: TaskRecord):
+        try:
+            return await asyncio.to_thread(
+                self.service.receipt,
+                record.thread_id,
+                record.request_id,
+            )
+        except (AttributeError, KeyError):
+            try:
+                return await asyncio.to_thread(
+                    self.service.receipt_for_run,
+                    record.thread_id,
+                    record.run_id,
+                )
+            except (AttributeError, KeyError):
+                return None
+
+    def _finalizer_done(self, task_id: str, task: asyncio.Task[Task]) -> None:
+        if self._finalizers.get(task_id) is task:
+            self._finalizers.pop(task_id, None)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.warning("A2A task finalizer failed for %s: %s", task_id, error)
+
+    def _ensure_finalizer(self, record: TaskRecord) -> asyncio.Task[Task]:
+        task_id = record.task.id
+        existing = self._finalizers.get(task_id)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(self._finalize_run(record))
+        self._finalizers[task_id] = task
+        task.add_done_callback(
+            lambda done, task_id=task_id: self._finalizer_done(task_id, done)
+        )
+        return task
+
+    def _build_final_task(
+        self,
+        record: TaskRecord,
+        *,
+        status: str,
+        output: str | None,
+        error: str | None,
+    ) -> Task:
+        task = record.task
+        state = _STATE_MAP.get(status, TaskState.WORKING)
+        status_message = None
+        history = list(task.history)
+        if state == TaskState.COMPLETED:
+            if output is not None:
+                history.append(
+                    new_text_message(
+                        output,
+                        role=Role.AGENT,
+                        context_id=task.context_id,
+                        task_id=task.id,
+                    )
+                )
+        else:
+            text = error or {
+                TaskState.FAILED: "Task failed",
+                TaskState.CANCELED: "Task canceled",
+                TaskState.INPUT_REQUIRED: "Input required",
+            }.get(state, "Task updated")
+            status_message = new_text_message(
+                text,
+                role=Role.AGENT,
+                context_id=task.context_id,
+                task_id=task.id,
+            )
+            history.append(status_message)
+        artifact_id = task.artifacts[0].artifact_id if task.artifacts else uuid4().hex
+        artifacts = (
+            [
+                Artifact(
+                    artifact_id=artifact_id,
+                    name="response",
+                    parts=[new_text_part(output)],
+                )
+            ]
+            if output is not None
+            else list(task.artifacts)
+        )
+        return Task(
+            id=task.id,
+            context_id=task.context_id,
+            status=TaskStatus(
+                state=state,
+                message=status_message,
+                timestamp=utc_now_isoformat(),
+            ),
+            artifacts=artifacts,
+            history=history,
+            metadata=task.metadata,
+        )
+
+    async def _finalize_run(self, record: TaskRecord) -> Task:
+        receipt = None
+        try:
+            receipt = await self.service.wait(record.thread_id, record.request_id)
+        except ServiceRecoveryRequiredError:
+            receipt = await self._read_receipt(record)
+            if receipt is None or receipt.status in {"accepted", "running"}:
+                raise
+        latest = self._store_instance().get(record.task.id)
+        if latest is not None and latest.task.status.state in TERMINAL_TASK_STATES:
+            return latest.task
+        if latest is not None:
+            record = latest
+        status = receipt.status if receipt is not None else "failed"
+        output = None
+        if status == "completed":
+            try:
+                result = await self.service.run_result(record.thread_id, record.run_id)
+                output = result.output
+            except Exception:
+                logger.debug(
+                    "Could not read A2A run result for %s",
+                    record.task.id,
+                    exc_info=True,
+                )
+        final_task = self._build_final_task(
+            record,
+            status=status,
+            output=output,
+            error=receipt.error if receipt is not None else None,
+        )
+        self._store_instance().save(
+            final_task,
+            thread_id=record.thread_id,
+            run_id=record.run_id,
+            request_id=record.request_id,
+        )
+        return final_task
+
+    async def _reconcile_task(self, record: TaskRecord) -> TaskRecord:
+        if record.task.status.state in SETTLED_TASK_STATES:
+            return record
+        receipt = await self._read_receipt(record)
+        if receipt is not None and receipt.status not in {"accepted", "running"}:
+            finalizer = self._ensure_finalizer(record)
+            try:
+                await asyncio.shield(finalizer)
+            except Exception:
+                logger.debug(
+                    "A2A task reconciliation failed for %s",
+                    record.task.id,
+                    exc_info=True,
+                )
+            updated = self._store_instance().get(record.task.id)
+            if updated is not None:
+                return updated
+        return record
+
+    @staticmethod
+    async def _next_watcher_event(watcher):
+        try:
+            return await watcher.__anext__()
+        except StopAsyncIteration:
+            return None
 
     def _build_card(self, headers: dict[bytes, bytes]) -> AgentCard:
         if self.public_url:
@@ -294,11 +469,12 @@ class A2AExtension(ServiceExtension):
             record = self._store_instance().get(request.id)
             if record is None:
                 raise A2AError(TASK_NOT_FOUND, f"Task {request.id!r} not found")
+            record = await self._reconcile_task(record)
             task = _project_task(record.task, history_length=request.history_length)
             return Response(encode_json(rpc_result(data.id, task)))
         if method == "ListTasks":
             request = _convert_params(params, ListTasksRequest)
-            response = self._list_tasks(request)
+            response = await self._list_tasks(request)
             return Response(encode_json(rpc_result(data.id, response)))
         if method == "CancelTask":
             request = _convert_params(params, CancelTaskRequest)
@@ -327,7 +503,23 @@ class A2AExtension(ServiceExtension):
             )
         raise A2AError(METHOD_NOT_FOUND, f"Unknown method {method!r}")
 
-    def _prepare_send(self, params: dict[str, Any]) -> _PreparedMessage:
+    def _validate_replay(self, record: TaskRecord, text: str) -> None:
+        if record.request_hash:
+            if record.request_hash != request_text_hash(text):
+                raise A2AError(
+                    INVALID_PARAMS,
+                    "`messageId` was already used with different message content",
+                )
+            return
+        if record.task.history:
+            first = record.task.history[0]
+            if first.role == Role.USER and get_message_text(first) != text:
+                raise A2AError(
+                    INVALID_PARAMS,
+                    "`messageId` was already used with different message content",
+                )
+
+    def _prepare_send(self, params: dict[str, Any]) -> _PreparedMessage:  # noqa: C901
         request = _convert_params(params, SendMessageRequest)
         message = request.message
         if not message.parts:
@@ -341,10 +533,7 @@ class A2AExtension(ServiceExtension):
         text = get_message_text(message)
         if not text:
             raise A2AError(INVALID_PARAMS, "Message must contain non-empty text")
-        context_id = message.context_id or uuid4().hex
         request_id = message.message_id or uuid4().hex
-        thread_id = self._thread_id(context_id)
-        existing = None
         if message.task_id:
             record = self._store_instance().get(message.task_id)
             if record is None:
@@ -355,9 +544,22 @@ class A2AExtension(ServiceExtension):
                 UNSUPPORTED_OPERATION,
                 "Continuing an existing task is not supported yet",
             )
-        existing = self._store_instance().get_by_request(thread_id, request_id)
+        existing = None
+        if message.context_id:
+            context_id = message.context_id
+            thread_id = self._thread_id(context_id)
+            existing = self._store_instance().get_by_request(thread_id, request_id)
+        else:
+            existing = self._store_instance().get_by_request_id(request_id)
+            if existing is not None:
+                context_id = existing.task.context_id
+                thread_id = existing.thread_id
+            else:
+                context_id = uuid4().hex
+                thread_id = self._thread_id(context_id)
         task_id = message.task_id or uuid4().hex
         if existing is not None:
+            self._validate_replay(existing, text)
             task_id = existing.task.id
         return _PreparedMessage(
             text=text,
@@ -381,11 +583,12 @@ class A2AExtension(ServiceExtension):
         final: dict[str, Any],
     ) -> AsyncIterator[StreamResponse]:
         if prepared.existing is not None:
-            record = prepared.existing
-            if record.task.status.state in TERMINAL_TASK_STATES:
+            record = await self._reconcile_task(prepared.existing)
+            if record.task.status.state in SETTLED_TASK_STATES:
                 final["task"] = record.task
                 yield StreamResponse(task=record.task)
                 return
+            self._ensure_finalizer(record)
             async with self.service.watch(record.thread_id) as watcher:
                 watcher.release_snapshot()
                 yield StreamResponse(task=record.task)
@@ -417,7 +620,9 @@ class A2AExtension(ServiceExtension):
                 thread_id=prepared.thread_id,
                 run_id=receipt.run_id,
                 request_id=prepared.request_id,
+                request_text=prepared.text,
             )
+            self._ensure_finalizer(record)
             yield StreamResponse(task=initial_task)
             async for event in self._follow_run(record, watcher, final):
                 yield event
@@ -433,17 +638,124 @@ class A2AExtension(ServiceExtension):
         context_id = task.context_id
         artifact_id = task.artifacts[0].artifact_id if task.artifacts else uuid4().hex
         sent_chunks = 1 if task.artifacts else 0
-        output: str | None = None
         accumulated = ""
-        terminal_type: str | None = None
         last_chunk_sent = False
-        async for event in watcher:
-            if event.run_id != record.run_id:
-                continue
-            if event.type == "message.delta":
-                delta = event.data.get("delta")
-                if isinstance(delta, str) and delta:
-                    accumulated += delta
+        finalizer = self._ensure_finalizer(record)
+        next_event: asyncio.Task[Any] | None = None
+        try:
+            while True:
+                if next_event is None:
+                    next_event = asyncio.create_task(self._next_watcher_event(watcher))
+                done, _ = await asyncio.wait(
+                    (next_event, finalizer),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if next_event in done:
+                    event = next_event.result()
+                    next_event = None
+                    if event is None:
+                        break
+                    if event.run_id != record.run_id:
+                        continue
+                    if event.type == "message.delta":
+                        delta = event.data.get("delta")
+                        if isinstance(delta, str) and delta:
+                            accumulated += delta
+                            yield StreamResponse(
+                                artifact_update=TaskArtifactUpdateEvent(
+                                    task_id=task_id,
+                                    context_id=context_id,
+                                    artifact=Artifact(
+                                        artifact_id=artifact_id,
+                                        name="response",
+                                        parts=[new_text_part(delta)],
+                                    ),
+                                    append=sent_chunks > 0,
+                                    last_chunk=False,
+                                )
+                            )
+                            sent_chunks += 1
+                    elif event.type == "message.end":
+                        content = event.data.get("content")
+                        if content is not None:
+                            if isinstance(content, str):
+                                output = content
+                            else:
+                                output = msgspec.json.encode(content).decode("utf-8")
+                            if sent_chunks == 0 and output:
+                                yield StreamResponse(
+                                    artifact_update=TaskArtifactUpdateEvent(
+                                        task_id=task_id,
+                                        context_id=context_id,
+                                        artifact=Artifact(
+                                            artifact_id=artifact_id,
+                                            name="response",
+                                            parts=[new_text_part(output)],
+                                        ),
+                                        append=False,
+                                        last_chunk=True,
+                                    )
+                                )
+                                sent_chunks = 1
+                                last_chunk_sent = True
+                            elif sent_chunks > 0 and not last_chunk_sent:
+                                yield StreamResponse(
+                                    artifact_update=TaskArtifactUpdateEvent(
+                                        task_id=task_id,
+                                        context_id=context_id,
+                                        artifact=Artifact(
+                                            artifact_id=artifact_id,
+                                            name="response",
+                                            parts=[],
+                                        ),
+                                        append=True,
+                                        last_chunk=True,
+                                    )
+                                )
+                                last_chunk_sent = True
+                    elif event.type == "tool.start":
+                        tool_name = event.data.get("tool_name") or event.data.get(
+                            "name"
+                        )
+                        if tool_name:
+                            yield StreamResponse(
+                                status_update=TaskStatusUpdateEvent(
+                                    task_id=task_id,
+                                    context_id=context_id,
+                                    status=TaskStatus(
+                                        state=TaskState.WORKING,
+                                        timestamp=utc_now_isoformat(),
+                                    ),
+                                    metadata={"tool": tool_name},
+                                )
+                            )
+                    elif event.type in {
+                        "run.end",
+                        "run.error",
+                        "run.paused",
+                        "run.interrupted",
+                    }:
+                        break
+                    continue
+                if finalizer in done:
+                    break
+        finally:
+            if next_event is not None:
+                next_event.cancel()
+                await asyncio.gather(next_event, return_exceptions=True)
+        try:
+            final_task = await asyncio.shield(finalizer)
+        except Exception:
+            logger.exception("A2A task finalization failed for %s", task_id)
+            latest = self._store_instance().get(task_id)
+            if latest is None:
+                raise
+            final_task = latest.task
+        final["task"] = final_task
+        if final_task.status.state == TaskState.COMPLETED and not last_chunk_sent:
+            final_output = get_task_text(final_task)
+            if final_output:
+                if sent_chunks == 0:
                     yield StreamResponse(
                         artifact_update=TaskArtifactUpdateEvent(
                             task_id=task_id,
@@ -451,165 +763,42 @@ class A2AExtension(ServiceExtension):
                             artifact=Artifact(
                                 artifact_id=artifact_id,
                                 name="response",
-                                parts=[new_text_part(delta)],
+                                parts=[new_text_part(final_output)],
                             ),
-                            append=sent_chunks > 0,
-                            last_chunk=False,
+                            append=False,
+                            last_chunk=True,
                         )
                     )
-                    sent_chunks += 1
-            elif event.type == "message.end":
-                content = event.data.get("content")
-                if content is not None:
-                    if isinstance(content, str):
-                        output = content
-                    else:
-                        output = msgspec.json.encode(content).decode("utf-8")
-                    if sent_chunks == 0 and output:
-                        yield StreamResponse(
-                            artifact_update=TaskArtifactUpdateEvent(
-                                task_id=task_id,
-                                context_id=context_id,
-                                artifact=Artifact(
-                                    artifact_id=artifact_id,
-                                    name="response",
-                                    parts=[new_text_part(output)],
-                                ),
-                                append=False,
-                                last_chunk=True,
-                            )
-                        )
-                        sent_chunks = 1
-                        last_chunk_sent = True
-                    elif sent_chunks > 0 and not last_chunk_sent:
-                        yield StreamResponse(
-                            artifact_update=TaskArtifactUpdateEvent(
-                                task_id=task_id,
-                                context_id=context_id,
-                                artifact=Artifact(
-                                    artifact_id=artifact_id,
-                                    name="response",
-                                    parts=[],
-                                ),
-                                append=True,
-                                last_chunk=True,
-                            )
-                        )
-                        last_chunk_sent = True
-            elif event.type == "tool.start":
-                tool_name = event.data.get("tool_name") or event.data.get("name")
-                if tool_name:
+                elif final_output.startswith(accumulated) and len(final_output) > len(
+                    accumulated
+                ):
                     yield StreamResponse(
-                        status_update=TaskStatusUpdateEvent(
+                        artifact_update=TaskArtifactUpdateEvent(
                             task_id=task_id,
                             context_id=context_id,
-                            status=TaskStatus(
-                                state=TaskState.WORKING,
-                                timestamp=utc_now_isoformat(),
+                            artifact=Artifact(
+                                artifact_id=artifact_id,
+                                name="response",
+                                parts=[new_text_part(final_output[len(accumulated) :])],
                             ),
-                            metadata={"tool": tool_name},
+                            append=True,
+                            last_chunk=True,
                         )
                     )
-            elif event.type in {
-                "run.end",
-                "run.error",
-                "run.paused",
-                "run.interrupted",
-            }:
-                terminal_type = event.type
-                break
-        receipt = None
-        try:
-            receipt = await self.service.wait(record.thread_id, record.request_id)
-        except Exception:
-            receipt = None
-        status = receipt.status if receipt is not None else None
-        if status is None:
-            status = {
-                "run.end": "completed",
-                "run.error": "failed",
-                "run.paused": "paused",
-                "run.interrupted": "interrupted",
-            }.get(terminal_type, "completed")
-        error = receipt.error if receipt is not None else None
-        if output is None and status == "completed":
-            try:
-                result = await self.service.run_result(record.thread_id, record.run_id)
-                output = result.output
-            except Exception:
-                output = None
-        if output is None and accumulated:
-            output = accumulated
-        state = _STATE_MAP.get(status, TaskState.WORKING)
-        status_message = None
-        history = list(task.history)
-        if state == TaskState.COMPLETED:
-            if output is not None:
-                history.append(
-                    new_text_message(
-                        output,
-                        role=Role.AGENT,
-                        context_id=context_id,
-                        task_id=task_id,
+                else:
+                    yield StreamResponse(
+                        artifact_update=TaskArtifactUpdateEvent(
+                            task_id=task_id,
+                            context_id=context_id,
+                            artifact=Artifact(
+                                artifact_id=artifact_id,
+                                name="response",
+                                parts=[],
+                            ),
+                            append=True,
+                            last_chunk=True,
+                        )
                     )
-                )
-        else:
-            text = error or {
-                TaskState.FAILED: "Task failed",
-                TaskState.CANCELED: "Task canceled",
-                TaskState.INPUT_REQUIRED: "Input required",
-            }.get(state, "Task updated")
-            status_message = new_text_message(
-                text,
-                role=Role.AGENT,
-                context_id=context_id,
-                task_id=task_id,
-            )
-            history.append(status_message)
-        artifacts = (
-            [
-                Artifact(
-                    artifact_id=artifact_id,
-                    name="response",
-                    parts=[new_text_part(output)],
-                )
-            ]
-            if output is not None
-            else list(task.artifacts)
-        )
-        final_task = Task(
-            id=task_id,
-            context_id=context_id,
-            status=TaskStatus(
-                state=state,
-                message=status_message,
-                timestamp=utc_now_isoformat(),
-            ),
-            artifacts=artifacts,
-            history=history,
-            metadata=task.metadata,
-        )
-        self._store_instance().save(
-            final_task,
-            thread_id=record.thread_id,
-            run_id=record.run_id,
-            request_id=record.request_id,
-        )
-        final["task"] = final_task
-        if output is not None and sent_chunks == 0:
-            yield StreamResponse(
-                artifact_update=TaskArtifactUpdateEvent(
-                    task_id=task_id,
-                    context_id=context_id,
-                    artifact=Artifact(
-                        artifact_id=artifact_id,
-                        name="response",
-                        parts=[new_text_part(output)],
-                    ),
-                    append=False,
-                    last_chunk=True,
-                )
-            )
         yield StreamResponse(
             status_update=TaskStatusUpdateEvent(
                 task_id=task_id,
@@ -641,9 +830,11 @@ class A2AExtension(ServiceExtension):
         record: TaskRecord,
         request_id: str | int | None,
     ) -> AsyncIterator[bytes]:
-        if record.task.status.state in TERMINAL_TASK_STATES:
+        record = await self._reconcile_task(record)
+        if record.task.status.state in SETTLED_TASK_STATES:
             yield sse_frame(rpc_result(request_id, StreamResponse(task=record.task)))
             return
+        self._ensure_finalizer(record)
         final: dict[str, Any] = {}
         try:
             async with self.service.watch(record.thread_id) as watcher:
@@ -666,8 +857,8 @@ class A2AExtension(ServiceExtension):
         record = self._store_instance().get(task_id)
         if record is None:
             raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
-        task = record.task
-        if task.status.state in TERMINAL_TASK_STATES:
+        record = await self._reconcile_task(record)
+        if record.task.status.state in TERMINAL_TASK_STATES:
             raise A2AError(TASK_NOT_CANCELABLE, "Task cannot be canceled")
         try:
             interrupted = await self.service.interrupt(record.thread_id, record.run_id)
@@ -675,45 +866,63 @@ class A2AExtension(ServiceExtension):
             raise _service_error(error) from error
         if not interrupted:
             raise A2AError(TASK_NOT_CANCELABLE, "Task cannot be canceled")
-        receipt = None
+        finalizer = self._ensure_finalizer(record)
         try:
-            receipt = await self.service.wait(record.thread_id, record.request_id)
+            canceled = await asyncio.shield(finalizer)
         except Exception:
-            receipt = None
-        status = receipt.status if receipt is not None else "interrupted"
-        state = _STATE_MAP.get(status, TaskState.CANCELED)
-        if state not in TERMINAL_TASK_STATES:
-            state = TaskState.CANCELED
-        status_message = new_text_message(
-            "Task canceled",
-            role=Role.AGENT,
-            context_id=record.task.context_id,
-            task_id=task_id,
-        )
-        canceled = Task(
-            id=task_id,
-            context_id=task.context_id,
-            status=TaskStatus(
-                state=state,
-                message=status_message,
-                timestamp=utc_now_isoformat(),
-            ),
-            artifacts=task.artifacts,
-            history=[*task.history, status_message],
-            metadata=task.metadata,
-        )
-        self._store_instance().save(
-            canceled,
-            thread_id=record.thread_id,
-            run_id=record.run_id,
-            request_id=record.request_id,
-        )
+            logger.debug("A2A cancel finalization fallback", exc_info=True)
+            receipt = await self._read_receipt(record)
+            status = receipt.status if receipt is not None else "interrupted"
+            if status not in {"interrupted", "failed", "completed", "paused"}:
+                status = "interrupted"
+            canceled = self._build_final_task(
+                record,
+                status=status,
+                output=None,
+                error=receipt.error if receipt is not None else None,
+            )
+            self._store_instance().save(
+                canceled,
+                thread_id=record.thread_id,
+                run_id=record.run_id,
+                request_id=record.request_id,
+            )
+        if canceled.status.state not in TERMINAL_TASK_STATES:
+            status_message = new_text_message(
+                "Task canceled",
+                role=Role.AGENT,
+                context_id=record.task.context_id,
+                task_id=task_id,
+            )
+            canceled = Task(
+                id=task_id,
+                context_id=record.task.context_id,
+                status=TaskStatus(
+                    state=TaskState.CANCELED,
+                    message=status_message,
+                    timestamp=utc_now_isoformat(),
+                ),
+                artifacts=record.task.artifacts,
+                history=[*record.task.history, status_message],
+                metadata=record.task.metadata,
+            )
+            self._store_instance().save(
+                canceled,
+                thread_id=record.thread_id,
+                run_id=record.run_id,
+                request_id=record.request_id,
+            )
         return canceled
 
-    def _list_tasks(  # noqa: C901
+    async def _list_tasks(  # noqa: C901
         self, request: ListTasksRequest
     ) -> ListTasksResponse:
-        records = self._store_instance().list_records()
+        records = []
+        for record in self._store_instance().list_records():
+            if record.task.status.state in SETTLED_TASK_STATES:
+                records.append(record)
+            else:
+                records.append(await self._reconcile_task(record))
         threshold = None
         if request.status_timestamp_after:
             threshold = parse_utc_timestamp(request.status_timestamp_after)

@@ -7,6 +7,7 @@ import socket
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
+import httpx2
 import pytest
 import uvicorn
 from msgflux.data.stores import InMemoryCheckpointStore
@@ -19,6 +20,7 @@ from msgflux.runtime.service.http import create_service_app
 from msgflux_a2a import (
     A2AAgent,
     A2AClient,
+    A2AClientError,
     A2AError,
     A2AExtension,
     Message,
@@ -30,6 +32,7 @@ from msgflux_a2a import (
 )
 from msgflux_a2a.errors import (
     CONTENT_TYPE_NOT_SUPPORTED,
+    INVALID_PARAMS,
     METHOD_NOT_FOUND,
     TASK_NOT_FOUND,
 )
@@ -166,6 +169,14 @@ async def test_idempotency_and_context_grouping():
             message_id="message-1",
         )
         assert duplicate.id == first.id
+        with pytest.raises(A2AError) as conflict:
+            await client.send_message(
+                "different input",
+                context_id=first.context_id,
+                message_id="message-1",
+            )
+        assert conflict.value.code == INVALID_PARAMS
+
         second = await client.send_message("again", context_id=first.context_id)
         assert second.id != first.id
         assert second.context_id == first.context_id
@@ -173,6 +184,157 @@ async def test_idempotency_and_context_grouping():
         listed = await client.list_tasks(context_id=first.context_id)
         assert listed.total_size == 2
         assert {task.id for task in listed.tasks} == {first.id, second.id}
+
+
+@pytest.mark.asyncio
+async def test_idempotency_retries_first_send_without_context():
+    agent = _agent()
+    async with _harness(agent) as (_service, client, _extension):
+        first = await client.send_message("hello", message_id="message-no-context")
+        retry = await client.send_message("hello", message_id="message-no-context")
+        assert retry.id == first.id
+        assert retry.context_id == first.context_id
+        with pytest.raises(A2AError) as conflict:
+            await client.send_message(
+                "different input",
+                message_id="message-no-context",
+            )
+        assert conflict.value.code == INVALID_PARAMS
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_finalizes_task_and_subscribe_reconciles():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    agent = _agent()
+
+    async def delayed(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return _response("finished after disconnect")
+
+    agent.generator.aforward = AsyncMock(side_effect=delayed)
+    async with _harness(agent) as (service, client, _extension):
+        stream = client.stream_message("slow", message_id="disconnect-1")
+        first = await anext(stream)
+        assert first.task is not None
+        task_id = first.task.id
+        context_id = first.task.context_id
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await stream.aclose()
+        release.set()
+        await asyncio.wait_for(
+            service.wait(f"a2a:{context_id}", "disconnect-1"),
+            timeout=2,
+        )
+
+        async def collect_subscription():
+            return [event async for event in client.subscribe(task_id)]
+
+        subscribed = await asyncio.wait_for(collect_subscription(), timeout=2)
+        assert subscribed
+        final_event = subscribed[-1]
+        if final_event.task is not None:
+            final_task = final_event.task
+        else:
+            final_task = await client.get_task(task_id)
+        assert final_task.status.state == TaskState.COMPLETED
+        assert "finished after disconnect" in get_task_text(final_task)
+
+        fetched = await client.get_task(task_id)
+        assert fetched.status.state == TaskState.COMPLETED
+        assert "finished after disconnect" in get_task_text(fetched)
+
+
+@pytest.mark.asyncio
+async def test_get_task_reconciles_stale_working_record():
+    agent = _agent()
+    async with _harness(agent) as (_service, client, extension):
+        task = await client.send_message("hello", message_id="reconcile-1")
+        stale = Task(
+            id=task.id,
+            context_id=task.context_id,
+            status=TaskStatus(
+                state=TaskState.WORKING,
+                timestamp=task.status.timestamp,
+            ),
+            history=task.history[:1],
+        )
+        extension._store_instance().save(
+            stale,
+            thread_id=f"a2a:{task.context_id}",
+            run_id=task.id,
+            request_id="reconcile-1",
+            request_text="hello",
+        )
+        fetched = await client.get_task(task.id)
+        assert fetched.status.state == TaskState.COMPLETED
+        assert get_task_text(fetched) == "hello from agent"
+
+
+def _card_payload(url):
+    return {
+        "name": "remote",
+        "description": "remote agent",
+        "version": "1.0",
+        "supportedInterfaces": [
+            {
+                "url": url,
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
+            }
+        ],
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "extendedAgentCard": False,
+        },
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_discover_restricts_credentials_to_same_origin():
+    async def discover(advertised_url, **kwargs):
+        transport = httpx2.MockTransport(
+            lambda _request: httpx2.Response(
+                200,
+                json=_card_payload(advertised_url),
+            )
+        )
+        async with httpx2.AsyncClient(transport=transport) as http:
+            return await A2AClient.discover(
+                "https://agent.example",
+                client=http,
+                **kwargs,
+            )
+
+    same_origin = await discover(
+        "https://agent.example:443/a2a",
+        token="secret",
+        headers={"X-API-Key": "secret"},
+    )
+    assert same_origin.rpc_url == "https://agent.example:443/a2a"
+    assert same_origin.token == "secret"
+
+    with pytest.raises(A2AClientError, match="different origin"):
+        await discover("https://other.example/a2a", token="secret")
+    with pytest.raises(A2AClientError, match="downgraded"):
+        await discover("http://agent.example/a2a", token="secret")
+
+    no_credentials = await discover("https://other.example/a2a")
+    assert no_credentials.rpc_url == "https://other.example/a2a"
+    assert no_credentials.token is None
+
+    allowed = await discover(
+        "https://other.example/a2a",
+        token="secret",
+        allow_cross_origin=True,
+    )
+    assert allowed.rpc_url == "https://other.example/a2a"
+    assert allowed.token == "secret"
 
 
 @pytest.mark.asyncio

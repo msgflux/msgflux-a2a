@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import time
 from pathlib import Path
@@ -22,10 +23,13 @@ CREATE TABLE IF NOT EXISTS a2a_tasks (
     request_id TEXT NOT NULL,
     status TEXT NOT NULL,
     task_json TEXT NOT NULL,
+    request_hash TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS a2a_tasks_request
     ON a2a_tasks(thread_id, request_id);
+CREATE INDEX IF NOT EXISTS a2a_tasks_request_id
+    ON a2a_tasks(request_id);
 CREATE INDEX IF NOT EXISTS a2a_tasks_context
     ON a2a_tasks(context_id, updated_at DESC);
 """
@@ -33,8 +37,8 @@ CREATE INDEX IF NOT EXISTS a2a_tasks_context
 _SAVE_TASK = """\
 INSERT INTO a2a_tasks
     (task_id, context_id, thread_id, run_id, request_id, status,
-     task_json, updated_at)
-SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ?1 IS NOT NULL
+     task_json, request_hash, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ?1 IS NOT NULL
 ON CONFLICT(task_id) DO UPDATE SET
     context_id=excluded.context_id,
     thread_id=excluded.thread_id,
@@ -42,8 +46,17 @@ ON CONFLICT(task_id) DO UPDATE SET
     request_id=excluded.request_id,
     status=excluded.status,
     task_json=excluded.task_json,
+    request_hash=CASE
+        WHEN excluded.request_hash != '' THEN excluded.request_hash
+        ELSE a2a_tasks.request_hash
+    END,
     updated_at=excluded.updated_at
 """
+
+
+def request_text_hash(text: str) -> str:
+    """Hash an A2A request input for idempotency checks."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class TaskRecord(msgspec.Struct, frozen=True):
@@ -52,6 +65,7 @@ class TaskRecord(msgspec.Struct, frozen=True):
     run_id: str
     request_id: str
     updated_at: float
+    request_hash: str = ""
 
 
 class SQLiteTaskStore:
@@ -72,6 +86,15 @@ class SQLiteTaskStore:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._connection.executescript(_CREATE_TABLES)
+            columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(a2a_tasks)")
+            }
+            if "request_hash" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE a2a_tasks ADD COLUMN "
+                    "request_hash TEXT NOT NULL DEFAULT ''"
+                )
             self._connection.commit()
         except BaseException:
             self._connection.close()
@@ -85,11 +108,15 @@ class SQLiteTaskStore:
         thread_id: str,
         run_id: str,
         request_id: str,
+        request_text: str | None = None,
     ) -> TaskRecord:
         updated_at = parse_utc_timestamp(task.status.timestamp)
         if updated_at is None:
             updated_at = time.time()
         payload = msgspec.json.encode(task).decode("utf-8")
+        request_hash = (
+            request_text_hash(request_text) if request_text is not None else ""
+        )
         with self._connection:
             execute_guarded_write(
                 self._connection,
@@ -102,11 +129,25 @@ class SQLiteTaskStore:
                     request_id,
                     task.status.state,
                     payload,
+                    request_hash,
                     updated_at,
                 ),
                 payload_chars=len(payload),
             )
-        return TaskRecord(task, thread_id, run_id, request_id, updated_at)
+        if not request_hash:
+            row = self._connection.execute(
+                "SELECT request_hash FROM a2a_tasks WHERE task_id=?", (task.id,)
+            ).fetchone()
+            if row is not None:
+                request_hash = row["request_hash"]
+        return TaskRecord(
+            task,
+            thread_id,
+            run_id,
+            request_id,
+            updated_at,
+            request_hash,
+        )
 
     def save(
         self,
@@ -115,6 +156,7 @@ class SQLiteTaskStore:
         thread_id: str,
         run_id: str,
         request_id: str,
+        request_text: str | None = None,
     ) -> TaskRecord:
         with self._lock:
             return self._save_locked(
@@ -122,6 +164,7 @@ class SQLiteTaskStore:
                 thread_id=thread_id,
                 run_id=run_id,
                 request_id=request_id,
+                request_text=request_text,
             )
 
     def update(self, task: Task) -> TaskRecord:
@@ -147,6 +190,7 @@ class SQLiteTaskStore:
             row["run_id"],
             row["request_id"],
             row["updated_at"],
+            row["request_hash"],
         )
 
     def get(self, task_id: str) -> TaskRecord | None:
@@ -165,6 +209,17 @@ class SQLiteTaskStore:
             ).fetchone()
         return self._record(row) if row is not None else None
 
+    def get_by_request_id(self, request_id: str) -> TaskRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT * FROM a2a_tasks
+                WHERE request_id=?
+                ORDER BY updated_at DESC, task_id
+                LIMIT 1""",
+                (request_id,),
+            ).fetchone()
+        return self._record(row) if row is not None else None
+
     def list_records(self) -> list[TaskRecord]:
         with self._lock:
             rows = self._connection.execute(
@@ -180,4 +235,4 @@ class SQLiteTaskStore:
             self._connection.close()
 
 
-__all__ = ["SQLiteTaskStore", "TaskRecord"]
+__all__ = ["SQLiteTaskStore", "TaskRecord", "request_text_hash"]

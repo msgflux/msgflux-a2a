@@ -154,7 +154,7 @@ async def test_live_a2a_persistence_listing_and_subscribe(tmp_path):
         assert "LIVE_ONE" in get_task_text(first)
 
         duplicate = await client.send_message(
-            "This duplicate request must return the existing task.",
+            "Reply with exactly LIVE_ONE and nothing else.",
             context_id=first.context_id,
             message_id="live-message-1",
         )
