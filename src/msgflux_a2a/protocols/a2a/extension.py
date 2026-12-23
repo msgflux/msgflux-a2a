@@ -38,6 +38,11 @@ from msgflux_a2a.protocols.a2a.errors import (
     UNSUPPORTED_OPERATION,
     A2AError,
 )
+from msgflux_a2a.protocols.a2a.rest import (
+    rest_error_frame,
+    rest_error_response,
+    rest_response,
+)
 from msgflux_a2a.protocols.a2a.store import (
     SQLiteTaskStore,
     TaskRecord,
@@ -87,6 +92,13 @@ _STATE_MAP = {
 }
 _STATE_MAP.update({value: value for value in _STATE_MAP.values()})
 SETTLED_TASK_STATES = TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
+
+
+def _task_action(value: str) -> tuple[str, str | None]:
+    for suffix in (":cancel", ":subscribe"):
+        if value.endswith(suffix):
+            return value[: -len(suffix)], suffix[1:]
+    return value, None
 
 
 def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
@@ -139,11 +151,12 @@ class _PreparedMessage(msgspec.Struct):
 
 
 class A2AExtension(ServiceExtension):
-    """Expose one registered msgflux Agent through A2A 1.0 JSON-RPC/SSE.
+    """Expose one registered msgflux Agent through A2A 1.0 JSON-RPC and REST.
 
     The extension is opt-in through the msgflux service extension mechanism.
-    It supports text messages, synchronous SendMessage, streaming
-    SendStreamingMessage, GetTask, ListTasks, CancelTask, and SubscribeToTask.
+    It supports text messages, SendMessage, streaming SendStreamingMessage,
+    GetTask, ListTasks, CancelTask, and SubscribeToTask over JSON-RPC/SSE and
+    the HTTP+JSON/REST binding.
     """
 
     def __init__(
@@ -151,6 +164,7 @@ class A2AExtension(ServiceExtension):
         *,
         agent_id: str | None = None,
         rpc_path: str = "/a2a",
+        rest_path: str | None = None,
         store_path: str | None = None,
         name: str | None = None,
         description: str | None = None,
@@ -161,8 +175,13 @@ class A2AExtension(ServiceExtension):
         self.name = "a2a"
         if not isinstance(rpc_path, str) or not rpc_path.startswith("/"):
             raise ValueError("`rpc_path` must be an absolute path starting with '/'")
+        if rest_path is None:
+            rest_path = rpc_path
+        if not isinstance(rest_path, str) or not rest_path.startswith("/"):
+            raise ValueError("`rest_path` must be an absolute path starting with '/'")
         self.agent_id = agent_id
-        self.rpc_path = rpc_path
+        self.rpc_path = rpc_path.rstrip("/") or "/"
+        self.rest_path = rest_path.rstrip("/") or "/"
         self.store_path = store_path
         self.display_name = name
         self.description = description
@@ -376,12 +395,19 @@ class A2AExtension(ServiceExtension):
 
     def _build_card(self, headers: dict[bytes, bytes]) -> AgentCard:
         if self.public_url:
-            base = self.public_url.rstrip("/")
-            rpc_url = base if base.endswith(self.rpc_path) else base + self.rpc_path
+            public = self.public_url.rstrip("/")
+            origin_base = public
+            for route in (self.rpc_path, self.rest_path):
+                normalized = route.rstrip("/")
+                if normalized and normalized != "/" and public.endswith(normalized):
+                    origin_base = public[: -len(normalized)]
+                    break
         else:
             host = headers.get(b"host", b"127.0.0.1").decode("latin-1")
             proto = headers.get(b"x-forwarded-proto", b"http").decode("latin-1")
-            rpc_url = f"{proto}://{host}{self.rpc_path}"
+            origin_base = f"{proto}://{host}"
+        rpc_url = origin_base + self.rpc_path
+        rest_url = origin_base + self.rest_path
         name = self.display_name or self.agent_id or "msgflux-a2a"
         description = self.description or f"msgflux Agent {self.agent_id}"
         skills: list[AgentSkill] = []
@@ -411,7 +437,12 @@ class A2AExtension(ServiceExtension):
                     url=rpc_url,
                     protocol_binding="JSONRPC",
                     protocol_version=A2A_VERSION,
-                )
+                ),
+                AgentInterface(
+                    url=rest_url,
+                    protocol_binding="HTTP+JSON",
+                    protocol_version=A2A_VERSION,
+                ),
             ],
             capabilities=AgentCapabilities(
                 streaming=True,
@@ -423,7 +454,7 @@ class A2AExtension(ServiceExtension):
             skills=skills,
         )
 
-    def register_http(self, router) -> None:
+    def register_http(self, router) -> None:  # noqa: C901
         @router.route("GET", AGENT_CARD_WELL_KNOWN_PATH)
         async def agent_card(headers: dict) -> Response:
             card = self._build_card(headers)
@@ -449,6 +480,171 @@ class A2AExtension(ServiceExtension):
                         )
                     )
                 )
+
+        prefix = self.rest_path.rstrip("/")
+
+        def rest_route(suffix: str) -> str:
+            return (prefix or "") + suffix
+
+        @router.route("POST", rest_route("/message:send"))
+        async def rest_send(data: dict[str, Any]) -> Response:
+            return await self._guarded_rest(self._rest_send(data))
+
+        @router.route("POST", rest_route("/message:stream"))
+        async def rest_stream(data: dict[str, Any]) -> Response | EventStream:
+            return await self._guarded_rest(self._rest_stream_send(data))
+
+        @router.route("GET", rest_route("/tasks"))
+        async def rest_list_tasks(
+            *,
+            contextId: str | None = None,  # noqa: N803
+            status: str | None = None,
+            pageSize: int | None = None,  # noqa: N803
+            pageToken: str | None = None,  # noqa: N803
+            historyLength: int | None = None,  # noqa: N803
+            statusTimestampAfter: str | None = None,  # noqa: N803
+            includeArtifacts: bool | None = None,  # noqa: N803
+            tenant: str | None = None,
+        ) -> Response:
+            request = ListTasksRequest(
+                tenant=tenant,
+                context_id=contextId,
+                status=status,
+                page_size=pageSize,
+                page_token=pageToken,
+                history_length=historyLength,
+                status_timestamp_after=statusTimestampAfter,
+                include_artifacts=includeArtifacts,
+            )
+            return await self._guarded_rest(self._rest_list_tasks(request))
+
+        @router.route("GET", rest_route("/tasks/{task_id}"))
+        async def rest_get_task(
+            task_id: str,
+            *,
+            historyLength: int | None = None,  # noqa: N803
+            tenant: str | None = None,
+        ) -> Response | EventStream:
+            del tenant
+            task_id, action = _task_action(task_id)
+            if action == "subscribe":
+                return await self._guarded_rest(self._rest_subscribe(task_id))
+            if action is not None:
+                return rest_error_response(
+                    A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
+                )
+            return await self._guarded_rest(self._rest_get_task(task_id, historyLength))
+
+        @router.route("POST", rest_route("/tasks/{task_id}"))
+        async def rest_task_action(task_id: str) -> Response | EventStream:
+            task_id, action = _task_action(task_id)
+            if action == "cancel":
+                return await self._guarded_rest(self._rest_cancel(task_id))
+            if action == "subscribe":
+                return await self._guarded_rest(self._rest_subscribe(task_id))
+            return rest_error_response(
+                A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
+            )
+
+        @router.route("POST", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
+        async def rest_create_push(task_id: str, data: dict[str, Any]) -> Response:
+            del task_id, data
+            return self._push_not_supported()
+
+        @router.route("GET", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
+        async def rest_list_push(task_id: str) -> Response:
+            del task_id
+            return self._push_not_supported()
+
+        @router.route(
+            "GET", rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}")
+        )
+        async def rest_get_push(task_id: str, config_id: str) -> Response:
+            del task_id, config_id
+            return self._push_not_supported()
+
+        @router.route(
+            "DELETE",
+            rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
+        )
+        async def rest_delete_push(task_id: str, config_id: str) -> Response:
+            del task_id, config_id
+            return self._push_not_supported()
+
+        @router.route("GET", rest_route("/extendedAgentCard"))
+        async def rest_extended_card() -> Response:
+            return rest_error_response(
+                A2AError(
+                    EXTENDED_AGENT_CARD_NOT_CONFIGURED,
+                    "Extended agent card is not configured",
+                )
+            )
+
+    @staticmethod
+    def _push_not_supported() -> Response:
+        return rest_error_response(
+            A2AError(
+                PUSH_NOTIFICATION_NOT_SUPPORTED,
+                "Push notifications are not supported",
+            )
+        )
+
+    async def _guarded_rest(self, operation):
+        try:
+            return await operation
+        except A2AError as error:
+            return rest_error_response(error)
+        except Exception:
+            logger.exception("A2A REST handler failed")
+            return rest_error_response(
+                A2AError(INTERNAL_ERROR, "Internal error"),
+            )
+
+    async def _rest_send(self, data: dict[str, Any]) -> Response:
+        prepared = self._prepare_send(data)
+        final: dict[str, Any] = {}
+        async for _event in self._execute_task(prepared, final):
+            pass
+        return rest_response(SendMessageResponse(task=final["task"]))
+
+    async def _rest_stream_send(self, data: dict[str, Any]) -> Response | EventStream:
+        prepared = self._prepare_send(data)
+        return EventStream(self._rest_stream_frames(self._execute_task(prepared, {})))
+
+    async def _rest_get_task(
+        self, task_id: str, history_length: int | None = None
+    ) -> Response:
+        record = self._store_instance().get(task_id)
+        if record is None:
+            raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
+        record = await self._reconcile_task(record)
+        task = _project_task(record.task, history_length=history_length)
+        return rest_response(task)
+
+    async def _rest_list_tasks(self, request: ListTasksRequest) -> Response:
+        return rest_response(await self._list_tasks(request))
+
+    async def _rest_cancel(self, task_id: str) -> Response:
+        return rest_response(await self._cancel_task(task_id))
+
+    async def _rest_subscribe(self, task_id: str) -> Response | EventStream:
+        record = self._store_instance().get(task_id)
+        if record is None:
+            raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
+        record = await self._reconcile_task(record)
+        if record.task.status.state in TERMINAL_TASK_STATES:
+            raise A2AError(UNSUPPORTED_OPERATION, "Task is already terminal")
+        return EventStream(self._rest_stream_frames(self._subscribe_events(record)))
+
+    async def _rest_stream_frames(self, events) -> AsyncIterator[bytes]:
+        try:
+            async for event in events:
+                yield sse_frame(wire(event))
+        except A2AError as error:
+            yield rest_error_frame(error)
+        except Exception:
+            logger.exception("A2A REST stream failed")
+            yield rest_error_frame(A2AError(INTERNAL_ERROR, "Internal error"))
 
     async def _dispatch_rpc(  # noqa: C901
         self, data: JsonRpcRequest
@@ -829,25 +1025,29 @@ class A2AExtension(ServiceExtension):
                 event="error",
             )
 
+    async def _subscribe_events(
+        self, record: TaskRecord
+    ) -> AsyncIterator[StreamResponse]:
+        record = await self._reconcile_task(record)
+        if record.task.status.state in SETTLED_TASK_STATES:
+            yield StreamResponse(task=record.task)
+            return
+        self._ensure_finalizer(record)
+        final: dict[str, Any] = {}
+        async with self.service.watch(record.thread_id) as watcher:
+            watcher.release_snapshot()
+            yield StreamResponse(task=record.task)
+            async for event in self._follow_run(record, watcher, final):
+                yield event
+
     async def _stream_subscribe_rpc(
         self,
         record: TaskRecord,
         request_id: str | int | None,
     ) -> AsyncIterator[bytes]:
-        record = await self._reconcile_task(record)
-        if record.task.status.state in SETTLED_TASK_STATES:
-            yield sse_frame(rpc_result(request_id, StreamResponse(task=record.task)))
-            return
-        self._ensure_finalizer(record)
-        final: dict[str, Any] = {}
         try:
-            async with self.service.watch(record.thread_id) as watcher:
-                watcher.release_snapshot()
-                yield sse_frame(
-                    rpc_result(request_id, StreamResponse(task=record.task))
-                )
-                async for event in self._follow_run(record, watcher, final):
-                    yield sse_frame(rpc_result(request_id, event))
+            async for event in self._subscribe_events(record):
+                yield sse_frame(rpc_result(request_id, event))
         except A2AError as error:
             yield sse_frame(rpc_error(request_id, error), event="error")
         except Exception:

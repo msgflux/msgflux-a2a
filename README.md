@@ -55,11 +55,19 @@ app = create_service_app(
 
 The extension exposes:
 
-- `GET /.well-known/agent-card.json` — Agent Card with JSONRPC 1.0 interface.
+- `GET /.well-known/agent-card.json` — Agent Card announcing both the
+  `JSONRPC` and `HTTP+JSON` 1.0 interfaces.
 - `POST /a2a` — A2A JSON-RPC methods: `SendMessage`,
   `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`,
   `SubscribeToTask`.
-- SSE responses for streaming methods.
+- HTTP+JSON/REST endpoints under `/a2a` (configurable with `rest_path`):
+  - `POST /a2a/message:send`
+  - `POST /a2a/message:stream` (SSE)
+  - `GET /a2a/tasks/{id}`
+  - `GET /a2a/tasks`
+  - `POST /a2a/tasks/{id}:cancel`
+  - `POST /a2a/tasks/{id}:subscribe` (SSE; `GET` is also accepted)
+- SSE responses for streaming methods in both bindings.
 
 Extension routes inherit the service's bearer authentication. The current
 version supports text parts only; file/raw/data parts return
@@ -107,8 +115,8 @@ class Coordinator(nn.Agent):
 
 ## Current Scope
 
-- A2A 1.0 JSON-RPC transport and Agent Card discovery.
+- A2A 1.0 JSON-RPC and HTTP+JSON/REST transports with Agent Card discovery.
 - Text messages, task snapshots, streaming artifact/status updates, listing,
   cancellation, and task subscription.
-- No push notifications, extended Agent Card, REST/gRPC bindings, or A2A 0.3
+- No push notifications, extended Agent Card, gRPC binding, or A2A 0.3
   compatibility yet.

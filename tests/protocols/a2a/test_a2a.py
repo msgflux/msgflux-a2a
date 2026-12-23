@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
@@ -115,6 +116,11 @@ async def test_card_discovery_and_send_message():
         assert card.default_output_modes == ["text/plain"]
         assert card.supported_interfaces[0].protocol_binding == "JSONRPC"
         assert card.supported_interfaces[0].url.endswith("/a2a")
+        assert len(card.supported_interfaces) == 2
+        rest_interface = card.supported_interfaces[1]
+        assert rest_interface.protocol_binding == "HTTP+JSON"
+        assert rest_interface.protocol_version == "1.0"
+        assert rest_interface.url.endswith("/a2a")
         assert card.skills[0].id == "main"
 
         task = await client.send_message("hello")
@@ -131,6 +137,159 @@ async def test_card_discovery_and_send_message():
         listed = await client.list_tasks()
         assert listed.total_size == 1
         assert listed.tasks[0].id == task.id
+
+
+@pytest.mark.asyncio
+async def test_rest_binding_send_get_list_errors_and_unsupported():
+    agent = _agent("hello rest")
+    async with _harness(agent) as (_service, client, _extension):
+        base = f"{client.base_url}/a2a"
+        headers = {
+            "Authorization": "Bearer secret",
+            "A2A-Version": "1.0",
+        }
+        async with httpx2.AsyncClient(headers=headers) as http:
+            request_body = {
+                "message": {
+                    "messageId": "rest-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "hello"}],
+                },
+                "configuration": {"acceptedOutputModes": ["text/plain"]},
+            }
+            response = await http.post(f"{base}/message:send", json=request_body)
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("application/a2a+json")
+            task = response.json()["task"]
+            assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+            artifact_text = "".join(
+                part.get("text", "")
+                for artifact in task.get("artifacts", [])
+                for part in artifact.get("parts", [])
+            )
+            assert artifact_text == "hello rest"
+
+            duplicate = await http.post(f"{base}/message:send", json=request_body)
+            assert duplicate.status_code == 200
+            assert duplicate.json()["task"]["id"] == task["id"]
+
+            conflict_body = {
+                "message": {
+                    "messageId": "rest-1",
+                    "contextId": task["contextId"],
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "different"}],
+                }
+            }
+            conflict = await http.post(f"{base}/message:send", json=conflict_body)
+            assert conflict.status_code == 400
+            error = conflict.json()["error"]
+            assert error["code"] == 400
+            assert error["status"] == "INVALID_ARGUMENT"
+            assert error["details"][0]["reason"] == "INVALID_PARAMS"
+
+            fetched = await http.get(
+                f"{base}/tasks/{task['id']}",
+                params={"historyLength": 1},
+            )
+            assert fetched.status_code == 200
+            fetched_task = fetched.json()
+            assert fetched_task["id"] == task["id"]
+            assert len(fetched_task["history"]) == 1
+
+            listed = await http.get(
+                f"{base}/tasks",
+                params={
+                    "contextId": task["contextId"],
+                    "pageSize": 10,
+                    "includeArtifacts": "true",
+                },
+            )
+            assert listed.status_code == 200
+            listed_body = listed.json()
+            assert listed_body["totalSize"] == 1
+            assert listed_body["pageSize"] == 10
+            assert listed_body["tasks"][0]["id"] == task["id"]
+
+            missing = await http.get(f"{base}/tasks/missing")
+            assert missing.status_code == 404
+            missing_error = missing.json()["error"]
+            assert missing_error["code"] == 404
+            assert missing_error["status"] == "NOT_FOUND"
+            assert missing_error["details"][0]["reason"] == "TASK_NOT_FOUND"
+
+            cancel = await http.post(f"{base}/tasks/{task['id']}:cancel")
+            assert cancel.status_code == 400
+            assert (
+                cancel.json()["error"]["details"][0]["reason"] == "TASK_NOT_CANCELABLE"
+            )
+
+            subscribe = await http.post(f"{base}/tasks/{task['id']}:subscribe")
+            assert subscribe.status_code == 400
+            assert (
+                subscribe.json()["error"]["details"][0]["reason"]
+                == "UNSUPPORTED_OPERATION"
+            )
+
+            push = await http.post(
+                f"{base}/tasks/{task['id']}/pushNotificationConfigs",
+                json={},
+            )
+            assert push.status_code == 400
+            assert (
+                push.json()["error"]["details"][0]["reason"]
+                == "PUSH_NOTIFICATION_NOT_SUPPORTED"
+            )
+
+            extended = await http.get(f"{base}/extendedAgentCard")
+            assert extended.status_code == 400
+            assert (
+                extended.json()["error"]["details"][0]["reason"]
+                == "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+            )
+
+
+@pytest.mark.asyncio
+async def test_rest_binding_streaming():
+    agent = _agent("hello rest stream")
+    async with _harness(agent) as (_service, client, _extension):
+        base = f"{client.base_url}/a2a"
+        headers = {
+            "Authorization": "Bearer secret",
+            "A2A-Version": "1.0",
+        }
+        async with httpx2.AsyncClient(headers=headers, timeout=10) as http:
+            events = []
+            async with http.stream(
+                "POST",
+                f"{base}/message:stream",
+                json={
+                    "message": {
+                        "messageId": "rest-stream-1",
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "hello"}],
+                    }
+                },
+            ) as response:
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("text/event-stream")
+                async for line in response.aiter_lines():
+                    if line.startswith("data: "):
+                        events.append(json.loads(line[len("data: ") :]))
+            assert events
+            assert events[0].get("task") is not None
+            artifact_text = "".join(
+                part.get("text", "")
+                for event in events
+                if "artifactUpdate" in event
+                for part in event["artifactUpdate"]["artifact"].get("parts", [])
+            )
+            assert artifact_text == "hello rest stream"
+            assert any(
+                event.get("statusUpdate", {}).get("status", {}).get("state")
+                == "TASK_STATE_COMPLETED"
+                for event in events
+            )
 
 
 @pytest.mark.asyncio

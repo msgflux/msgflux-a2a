@@ -8,6 +8,7 @@ import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx2
 import msgflux as mf
 import pytest
 import uvicorn
@@ -111,6 +112,37 @@ async def test_live_a2a_send_stream_and_tool():
         card = await client.get_agent_card()
         assert card.name == "main"
         assert card.supported_interfaces[0].url == f"{url}/a2a"
+        assert card.supported_interfaces[1].protocol_binding == "HTTP+JSON"
+        assert card.supported_interfaces[1].url == f"{url}/a2a"
+
+        async with httpx2.AsyncClient(
+            headers={"Authorization": "Bearer secret", "A2A-Version": "1.0"}
+        ) as http:
+            response = await http.post(
+                f"{url}/a2a/message:send",
+                json={
+                    "message": {
+                        "messageId": "live-rest-1",
+                        "role": "ROLE_USER",
+                        "parts": [
+                            {
+                                "text": (
+                                    "Reply with exactly A2A_REST_OK and nothing else."
+                                )
+                            }
+                        ],
+                    }
+                },
+            )
+            assert response.status_code == 200
+            rest_task = response.json()["task"]
+            assert rest_task["status"]["state"] == "TASK_STATE_COMPLETED"
+            rest_text = "".join(
+                part.get("text", "")
+                for artifact in rest_task.get("artifacts", [])
+                for part in artifact.get("parts", [])
+            )
+            assert "A2A_REST_OK" in rest_text
 
         task = await client.send_message("Reply with exactly A2A_OK and nothing else.")
         assert task.status.state == TaskState.COMPLETED
