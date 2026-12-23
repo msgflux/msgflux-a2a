@@ -6,6 +6,7 @@ import asyncio
 import os
 import socket
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import msgflux as mf
 import pytest
@@ -19,6 +20,7 @@ from msgflux_a2a import (
     A2AAgent,
     A2AClient,
     A2AExtension,
+    Task,
     TaskState,
     get_task_text,
 )
@@ -30,7 +32,16 @@ pytestmark = pytest.mark.skipif(
 
 
 @asynccontextmanager
-async def _live_server():
+async def _live_model():
+    model = mf.Model.chat_completion("opencode-go/deepseek-v4.1-flash")
+    try:
+        yield model
+    finally:
+        await model.aclose()
+
+
+@asynccontextmanager
+async def _live_server(store_path: str | Path | None = None):
     models = []
 
     def _session(_thread):
@@ -49,7 +60,10 @@ async def _live_server():
 
     service = AgentService(store=SQLiteServiceStore())
     service.register("main", _session)
-    extension = A2AExtension(agent_id="main")
+    extension = A2AExtension(
+        agent_id="main",
+        store_path=str(store_path) if store_path is not None else None,
+    )
     app = create_service_app(service, token="secret", extensions=[extension])
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -125,3 +139,103 @@ async def test_live_a2a_send_stream_and_tool():
         tool = A2AAgent(url, token="secret")
         reply = await tool.acall("Reply with exactly A2A_TOOL_OK and nothing else.")
         assert "A2A_TOOL_OK" in reply
+
+
+@pytest.mark.asyncio
+async def test_live_a2a_persistence_listing_and_subscribe(tmp_path):
+    store_path = tmp_path / "a2a.sqlite3"
+    async with _live_server(store_path=store_path) as (_url, client):
+        first = await client.send_message(
+            "Reply with exactly LIVE_ONE and nothing else.",
+            message_id="live-message-1",
+        )
+        assert isinstance(first, Task)
+        assert first.status.state == TaskState.COMPLETED
+        assert "LIVE_ONE" in get_task_text(first)
+
+        duplicate = await client.send_message(
+            "This duplicate request must return the existing task.",
+            context_id=first.context_id,
+            message_id="live-message-1",
+        )
+        assert duplicate.id == first.id
+        assert get_task_text(duplicate) == get_task_text(first)
+
+        second = await client.send_message(
+            "Reply with exactly LIVE_TWO and nothing else.",
+            context_id=first.context_id,
+        )
+        assert second.id != first.id
+        assert second.context_id == first.context_id
+        assert "LIVE_TWO" in get_task_text(second)
+
+        fetched = await client.get_task(first.id)
+        assert fetched.id == first.id
+        assert fetched.status.state == TaskState.COMPLETED
+        assert get_task_text(fetched) == get_task_text(first)
+
+        page1 = await client.list_tasks(context_id=first.context_id, page_size=1)
+        assert page1.total_size == 2
+        assert len(page1.tasks) == 1
+        assert page1.next_page_token
+        page2 = await client.list_tasks(
+            context_id=first.context_id,
+            page_size=1,
+            page_token=page1.next_page_token,
+        )
+        assert len(page2.tasks) == 1
+        assert {task.id for task in [*page1.tasks, *page2.tasks]} == {
+            first.id,
+            second.id,
+        }
+        assert page2.next_page_token == ""
+
+        completed = await client.list_tasks(
+            context_id=first.context_id,
+            status=TaskState.COMPLETED,
+        )
+        assert completed.total_size == 2
+        after_future = await client.list_tasks(
+            status_timestamp_after="2999-01-01T00:00:00Z"
+        )
+        assert after_future.total_size == 0
+        after_past = await client.list_tasks(
+            status_timestamp_after="2000-01-01T00:00:00Z"
+        )
+        assert after_past.total_size == 2
+
+        subscribed = [event async for event in client.subscribe(first.id)]
+        assert len(subscribed) == 1
+        assert subscribed[0].task is not None
+        assert subscribed[0].task.id == first.id
+        assert subscribed[0].task.status.state == TaskState.COMPLETED
+
+    async with _live_server(store_path=store_path) as (_url, reopened):
+        persisted = await reopened.get_task(first.id)
+        assert persisted.status.state == TaskState.COMPLETED
+        assert "LIVE_ONE" in get_task_text(persisted)
+        listed = await reopened.list_tasks(context_id=first.context_id)
+        assert listed.total_size == 2
+
+
+@pytest.mark.asyncio
+async def test_live_agent_uses_a2a_tool():
+    async with _live_server() as (url, _client):
+        async with _live_model() as model:
+            coordinator = Agent(
+                name="coordinator",
+                model=model,
+                system_prompt=(
+                    "You are a coordinator. You must call the available tool to get "
+                    "the answer. Do not answer from memory. Return exactly the tool "
+                    "result."
+                ),
+                tools=[A2AAgent(url, token="secret")],
+                checkpoint_store=InMemoryCheckpointStore(),
+            )
+            result = await coordinator.acall(
+                "Use the A2AAgent tool with the message: "
+                "'Reply with exactly LIVE_COORDINATOR_OK and nothing else.' "
+                "Then return the tool's answer."
+            )
+            assert "LIVE_COORDINATOR_OK" in str(result)
