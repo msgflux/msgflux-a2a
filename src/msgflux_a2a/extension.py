@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -16,6 +15,7 @@ from msgflux.runtime.service import (
 )
 from msgflux.runtime.service.extensions import ServiceExtension
 from msgflux.runtime.service.http import EventStream, Response
+from msgflux.utils.time import parse_utc_timestamp, utc_now_isoformat
 
 from msgflux_a2a.codec import (
     JsonRpcRequest,
@@ -79,10 +79,6 @@ _STATE_MAP = {
     "paused": TaskState.INPUT_REQUIRED,
 }
 _STATE_MAP.update({value: value for value in _STATE_MAP.values()})
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
@@ -411,7 +407,9 @@ class A2AExtension(ServiceExtension):
             initial_task = Task(
                 id=prepared.task_id,
                 context_id=prepared.context_id,
-                status=TaskStatus(state=TaskState.WORKING, timestamp=_utc_now()),
+                status=TaskStatus(
+                    state=TaskState.WORKING, timestamp=utc_now_isoformat()
+                ),
                 history=[prepared.message],
             )
             record = self._store_instance().save(
@@ -507,7 +505,7 @@ class A2AExtension(ServiceExtension):
                             context_id=context_id,
                             status=TaskStatus(
                                 state=TaskState.WORKING,
-                                timestamp=_utc_now(),
+                                timestamp=utc_now_isoformat(),
                             ),
                             metadata={"tool": tool_name},
                         )
@@ -585,7 +583,7 @@ class A2AExtension(ServiceExtension):
             status=TaskStatus(
                 state=state,
                 message=status_message,
-                timestamp=_utc_now(),
+                timestamp=utc_now_isoformat(),
             ),
             artifacts=artifacts,
             history=history,
@@ -698,7 +696,7 @@ class A2AExtension(ServiceExtension):
             status=TaskStatus(
                 state=state,
                 message=status_message,
-                timestamp=_utc_now(),
+                timestamp=utc_now_isoformat(),
             ),
             artifacts=task.artifacts,
             history=[*task.history, status_message],
@@ -718,15 +716,12 @@ class A2AExtension(ServiceExtension):
         records = self._store_instance().list_records()
         threshold = None
         if request.status_timestamp_after:
-            try:
-                threshold = datetime.fromisoformat(
-                    request.status_timestamp_after.replace("Z", "+00:00")
-                ).timestamp()
-            except ValueError as error:
+            threshold = parse_utc_timestamp(request.status_timestamp_after)
+            if threshold is None:
                 raise A2AError(
                     INVALID_PARAMS,
                     "`status_timestamp_after` must be an RFC 3339 timestamp",
-                ) from error
+                )
         filtered = []
         for record in records:
             task = record.task
