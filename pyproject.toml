@@ -13,7 +13,7 @@ authors = [
     { name = "msgflux", email = "vilson@msgflux.com" },
 ]
 dependencies = [
-    "msgflux>=1.0.0rc5",
+    "msgflux>=1.0.0rc6",
 ]
 
 [project.entry-points."msgflux.service_extensions"]
