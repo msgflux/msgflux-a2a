@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2
 import msgspec
@@ -59,6 +60,51 @@ def _rpc_url_from_card(card: AgentCard, base_url: str) -> str:
         if interface.protocol_binding == "JSONRPC" and interface.url:
             return interface.url.rstrip("/")
     return base_url.rstrip("/")
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not hostname:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, hostname.lower(), port
+
+
+def _validate_rpc_url(
+    base_url: str,
+    rpc_url: str,
+    *,
+    has_credentials: bool,
+    allow_cross_origin: bool,
+) -> None:
+    base_origin = _origin(base_url)
+    if base_origin is None:
+        raise A2AClientError("A2A base URL must be an absolute HTTP(S) URL")
+    rpc_origin = _origin(rpc_url)
+    if rpc_origin is None:
+        raise A2AClientError(
+            "A2A Agent Card advertised an invalid JSON-RPC interface URL"
+        )
+    if allow_cross_origin or rpc_origin == base_origin:
+        return
+    if base_origin[0] == "https" and rpc_origin[0] == "http":
+        raise A2AClientError(
+            "A2A Agent Card downgraded the JSON-RPC interface from HTTPS to HTTP; "
+            "pass allow_cross_origin=True only for a trusted Agent Card"
+        )
+    if has_credentials:
+        raise A2AClientError(
+            "A2A Agent Card advertised a JSON-RPC interface on a different origin; "
+            "refusing to reuse credentials. Pass allow_cross_origin=True only for "
+            "a trusted Agent Card"
+        )
 
 
 async def _fetch_card(
@@ -119,8 +165,17 @@ class A2AClient:
         headers: Mapping[str, str] | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
         client: httpx2.AsyncClient | None = None,
+        allow_cross_origin: bool = False,
     ) -> A2AClient:
-        """Fetch the Agent Card and construct a client for its JSON-RPC interface."""
+        """Fetch the Agent Card and construct a client for its JSON-RPC interface.
+
+        Credentials and custom headers are only reused when the advertised
+        JSON-RPC interface has the same origin as ``base_url``. Pass
+        ``allow_cross_origin=True`` only for a trusted Agent Card that
+        intentionally delegates to another origin.
+        """
+        if not isinstance(allow_cross_origin, bool):
+            raise TypeError("`allow_cross_origin` must be a boolean")
         owned = client is None
         http = client if client is not None else httpx2.AsyncClient(timeout=timeout)
         try:
@@ -133,11 +188,18 @@ class A2AClient:
         finally:
             if owned:
                 await http.aclose()
+        rpc_url = _rpc_url_from_card(card, base_url)
+        _validate_rpc_url(
+            base_url,
+            rpc_url,
+            has_credentials=bool(token or headers),
+            allow_cross_origin=allow_cross_origin,
+        )
         client_instance = cls(
             base_url,
             token=token,
             headers=headers,
-            rpc_url=_rpc_url_from_card(card, base_url),
+            rpc_url=rpc_url,
             timeout=timeout,
             client=client,
         )

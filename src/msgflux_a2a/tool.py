@@ -35,6 +35,7 @@ class A2AAgent:
         timeout: float = 60.0,
         context_id: str | None = None,
         client: A2AClient | None = None,
+        allow_cross_origin: bool = False,
     ) -> None:
         if name is not None:
             if not isinstance(name, str) or not name.strip():
@@ -45,6 +46,7 @@ class A2AAgent:
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.context_id = context_id
+        self.allow_cross_origin = allow_cross_origin
         self._client = client
 
     async def _run(self, message: str) -> str:
@@ -58,6 +60,7 @@ class A2AAgent:
                 token=self.token,
                 headers=self.headers,
                 timeout=self.timeout,
+                allow_cross_origin=self.allow_cross_origin,
             )
         try:
             result = await client.send_message(

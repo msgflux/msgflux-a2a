@@ -4,9 +4,7 @@ Agent2Agent (A2A) protocol integration for
 [msgflux](https://github.com/msgflux/msgflux).
 
 The package is an optional service extension and client for msgflux. It
-implements A2A 1.0 JSON-RPC over HTTP/SSE using `msgspec` and `httpx2` (already
-dependencies of msgflux); it does not require the A2A SDK, Pydantic, protobuf,
-or an external HTTP framework.
+implements A2A 1.0 JSON-RPC over HTTP/SSE using `msgspec` and `httpx2`.
 
 ## Install
 
@@ -22,8 +20,7 @@ uv pip install -e "../msgflux[service]"
 uv pip install -e .
 ```
 
-The service extension API used here is available on the current msgflux `main`
-until the next release includes it.
+Requires `msgflux>=1.0.0rc5`, which includes the service extension API.
 
 ## Expose a msgflux Agent as an A2A Server
 
@@ -83,6 +80,11 @@ async with await A2AClient.discover(
     task = await client.send_message("Explain this project briefly")
     print(task.status.state)
 ```
+
+`discover()` only reuses `token` and `headers` when the Agent Card
+advertises a JSON-RPC URL on the same origin as the discovery URL. Pass
+`allow_cross_origin=True` only when the card is trusted to delegate to another
+origin.
 
 For msgflux Agents, `A2AAgent` is a plain callable tool. Pass `name` when
 exposing more than one remote agent in the same `tools` list:
