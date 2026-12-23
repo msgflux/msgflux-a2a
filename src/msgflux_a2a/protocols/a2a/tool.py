@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 
-from msgflux_a2a.client import A2AClient
-from msgflux_a2a.errors import INVALID_AGENT_RESPONSE, A2AError
-from msgflux_a2a.types import (
+from msgflux_a2a.protocols.a2a.client import A2AClient
+from msgflux_a2a.protocols.a2a.errors import INVALID_AGENT_RESPONSE, A2AError
+from msgflux_a2a.protocols.a2a.types import (
     Message,
     Task,
     TaskState,

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import msgspec
 
-from msgflux_a2a.errors import (
+from msgflux_a2a.protocols.a2a.errors import (
     INTERNAL_ERROR,
     INVALID_REQUEST,
     A2AError,

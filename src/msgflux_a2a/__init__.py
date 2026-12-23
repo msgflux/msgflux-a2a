@@ -2,12 +2,13 @@
 
 __version__ = "0.1.0"
 
-from msgflux_a2a.client import A2AClient
-from msgflux_a2a.errors import A2AClientError, A2AError
-from msgflux_a2a.extension import A2AExtension
-from msgflux_a2a.tool import A2AAgent
-from msgflux_a2a.types import (
+from msgflux_a2a.protocols.a2a import (
     AGENT_CARD_WELL_KNOWN_PATH,
+    A2AAgent,
+    A2AClient,
+    A2AClientError,
+    A2AError,
+    A2AExtension,
     AgentCapabilities,
     AgentCard,
     AgentInterface,

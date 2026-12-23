@@ -10,16 +10,16 @@ from urllib.parse import urlsplit
 import httpx2
 import msgspec
 
-from msgflux_a2a.codec import (
+from msgflux_a2a.protocols.a2a.codec import (
     parse_rpc_response,
     rpc_request,
 )
-from msgflux_a2a.errors import (
+from msgflux_a2a.protocols.a2a.errors import (
     INVALID_PARAMS,
     A2AClientError,
     A2AError,
 )
-from msgflux_a2a.types import (
+from msgflux_a2a.protocols.a2a.types import (
     A2A_VERSION,
     AGENT_CARD_WELL_KNOWN_PATH,
     AgentCard,

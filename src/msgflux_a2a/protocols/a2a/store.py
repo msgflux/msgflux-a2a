@@ -12,7 +12,7 @@ import msgspec
 from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.utils.time import parse_utc_timestamp
 
-from msgflux_a2a.types import Task
+from msgflux_a2a.protocols.a2a.types import Task
 
 _CREATE_TABLES = """\
 CREATE TABLE IF NOT EXISTS a2a_tasks (

@@ -30,14 +30,14 @@ from msgflux_a2a import (
     TaskState,
     get_task_text,
 )
-from msgflux_a2a.errors import (
+from msgflux_a2a.protocols.a2a.errors import (
     CONTENT_TYPE_NOT_SUPPORTED,
     INVALID_PARAMS,
     METHOD_NOT_FOUND,
     TASK_NOT_FOUND,
 )
-from msgflux_a2a.store import SQLiteTaskStore
-from msgflux_a2a.types import TaskStatus
+from msgflux_a2a.protocols.a2a.store import SQLiteTaskStore
+from msgflux_a2a.protocols.a2a.types import TaskStatus
 
 
 def _response(text="hello from agent"):
@@ -451,7 +451,7 @@ def test_entry_point_exposes_a2a_service_extension():
 
     catalog = ServiceExtensionCatalog({"a2a": ServiceExtensionConfig()})
     info = catalog.resolve("a2a")
-    assert info.factory == "msgflux_a2a.extension:A2AExtension"
+    assert info.factory == "msgflux_a2a.protocols.a2a.extension:A2AExtension"
     extension = catalog.create("a2a")
     assert isinstance(extension, A2AExtension)
     assert extension.name == "a2a"

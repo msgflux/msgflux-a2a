@@ -18,14 +18,14 @@ from msgflux.runtime.service.extensions import ServiceExtension
 from msgflux.runtime.service.http import EventStream, Response
 from msgflux.utils.time import parse_utc_timestamp, utc_now_isoformat
 
-from msgflux_a2a.codec import (
+from msgflux_a2a.protocols.a2a.codec import (
     JsonRpcRequest,
     encode_json,
     rpc_error,
     rpc_result,
     sse_frame,
 )
-from msgflux_a2a.errors import (
+from msgflux_a2a.protocols.a2a.errors import (
     CONTENT_TYPE_NOT_SUPPORTED,
     EXTENDED_AGENT_CARD_NOT_CONFIGURED,
     INTERNAL_ERROR,
@@ -38,8 +38,12 @@ from msgflux_a2a.errors import (
     UNSUPPORTED_OPERATION,
     A2AError,
 )
-from msgflux_a2a.store import SQLiteTaskStore, TaskRecord, request_text_hash
-from msgflux_a2a.types import (
+from msgflux_a2a.protocols.a2a.store import (
+    SQLiteTaskStore,
+    TaskRecord,
+    request_text_hash,
+)
+from msgflux_a2a.protocols.a2a.types import (
     A2A_VERSION,
     AGENT_CARD_WELL_KNOWN_PATH,
     INTERRUPTED_TASK_STATES,
