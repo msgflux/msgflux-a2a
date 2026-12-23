@@ -84,7 +84,8 @@ async with await A2AClient.discover(
     print(task.status.state)
 ```
 
-For msgflux Agents, `A2AAgent` is a plain callable tool:
+For msgflux Agents, `A2AAgent` is a plain callable tool. Pass `name` when
+exposing more than one remote agent in the same `tools` list:
 
 ```python
 import msgflux as mf
@@ -93,7 +94,13 @@ from msgflux_a2a import A2AAgent
 
 class Coordinator(nn.Agent):
     model = mf.Model.chat_completion("openai/gpt-4.1-mini")
-    tools = [A2AAgent("http://127.0.0.1:8765", token="secret")]
+    tools = [
+        A2AAgent(
+            "http://127.0.0.1:8765",
+            name="research_a2a_agent",
+            token="secret",
+        )
+    ]
 ```
 
 ## Current Scope

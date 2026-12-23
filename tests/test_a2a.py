@@ -239,6 +239,24 @@ async def test_a2a_agent_tool_reuses_context():
         assert listed.total_size == 2
 
 
+def test_a2a_agent_exposes_msgflux_tool_schema():
+    model = Mock()
+    model.model_type = "chat_completion"
+    tool = A2AAgent("http://127.0.0.1:1", token="secret")
+    agent = Agent(
+        name="coordinator",
+        model=model,
+        tools=[tool],
+        checkpoint_store=InMemoryCheckpointStore(),
+    )
+    schemas = agent.tool_library.get_tool_json_schemas()
+    assert len(schemas) == 1
+    schema = schemas[0]["function"]
+    assert schema["name"] == "a2a_agent"
+    assert schema["parameters"]["properties"]["message"]["type"] == "string"
+    assert schema["parameters"]["required"] == ["message"]
+
+
 def test_task_store_persists_records(tmp_path):
     path = tmp_path / "a2a.sqlite3"
     store = SQLiteTaskStore(path)

@@ -21,16 +21,25 @@ class A2AAgent:
     Use an instance in an Agent's ``tools`` list.
     """
 
+    name = "a2a_agent"
+    display_name = "A2A Agent"
+    annotations = {"message": str, "return": str}
+
     def __init__(
         self,
         base_url: str,
         *,
+        name: str | None = None,
         token: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 60.0,
         context_id: str | None = None,
         client: A2AClient | None = None,
     ) -> None:
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("`name` must be a non-empty string")
+            self.name = name
         self.base_url = base_url
         self.token = token
         self.headers = dict(headers or {})
