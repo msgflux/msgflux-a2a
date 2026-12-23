@@ -69,8 +69,10 @@ The extension exposes:
   - `POST /a2a/tasks/{id}:subscribe` (SSE; `GET` is also accepted)
 - SSE responses for streaming methods in both bindings.
 
-Extension routes inherit the service's bearer authentication. The current
-version supports text parts only; file/raw/data parts return
+Extension routes inherit the service's bearer authentication. Clients should
+send `A2A-Version: 1.0`; unsupported versions return `VersionNotSupportedError`
+in the native envelope of the selected binding. The current version supports
+text parts only; file/raw/data parts return
 `ContentTypeNotSupportedError` (`-32005`). Continuing an existing non-terminal
 task is not supported yet; follow-up requests with the same `contextId` and no
 `taskId` create a new task in the same msgflux thread.

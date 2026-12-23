@@ -36,9 +36,11 @@ from msgflux_a2a.protocols.a2a.errors import (
     TASK_NOT_CANCELABLE,
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
+    VERSION_NOT_SUPPORTED,
     A2AError,
 )
 from msgflux_a2a.protocols.a2a.rest import (
+    RestRequest,
     rest_error_frame,
     rest_error_response,
     rest_response,
@@ -99,6 +101,26 @@ def _task_action(value: str) -> tuple[str, str | None]:
         if value.endswith(suffix):
             return value[: -len(suffix)], suffix[1:]
     return value, None
+
+
+def _query_int(value: str | None, name: str) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as error:
+        raise A2AError(INVALID_PARAMS, f"`{name}` must be an integer") from error
+
+
+def _query_bool(value: str | None, name: str) -> bool | None:
+    if value is None:
+        return None
+    lowered = value.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise A2AError(INVALID_PARAMS, f"`{name}` must be a boolean")
 
 
 def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
@@ -465,7 +487,9 @@ class A2AExtension(ServiceExtension):
 
         @router.route("POST", self.rpc_path)
         async def rpc(data: JsonRpcRequest, headers: dict) -> Response | EventStream:
-            del headers
+            version_error = self._version_error(headers)
+            if version_error is not None:
+                return Response(encode_json(rpc_error(data.id, version_error)))
             try:
                 return await self._dispatch_rpc(data)
             except A2AError as error:
@@ -487,111 +511,192 @@ class A2AExtension(ServiceExtension):
             return (prefix or "") + suffix
 
         @router.route("POST", rest_route("/message:send"))
-        async def rest_send(data: dict[str, Any]) -> Response:
-            return await self._guarded_rest(self._rest_send(data))
+        async def rest_send(headers: dict) -> Response | RestRequest:
+            error = self._version_error(headers)
+            if error is not None:
+                return rest_error_response(error)
+            return RestRequest(
+                lambda data: self._guarded_rest(lambda: self._rest_send(data)),
+                headers=headers,
+            )
 
         @router.route("POST", rest_route("/message:stream"))
-        async def rest_stream(data: dict[str, Any]) -> Response | EventStream:
-            return await self._guarded_rest(self._rest_stream_send(data))
+        async def rest_stream(headers: dict) -> Response | RestRequest:
+            error = self._version_error(headers)
+            if error is not None:
+                return rest_error_response(error)
+            return RestRequest(
+                lambda data: self._guarded_rest(lambda: self._rest_stream_send(data)),
+                headers=headers,
+            )
 
         @router.route("GET", rest_route("/tasks"))
         async def rest_list_tasks(
             *,
             contextId: str | None = None,  # noqa: N803
             status: str | None = None,
-            pageSize: int | None = None,  # noqa: N803
+            pageSize: str | None = None,  # noqa: N803
             pageToken: str | None = None,  # noqa: N803
-            historyLength: int | None = None,  # noqa: N803
+            historyLength: str | None = None,  # noqa: N803
             statusTimestampAfter: str | None = None,  # noqa: N803
-            includeArtifacts: bool | None = None,  # noqa: N803
+            includeArtifacts: str | None = None,  # noqa: N803
             tenant: str | None = None,
+            headers: dict,
         ) -> Response:
-            request = ListTasksRequest(
-                tenant=tenant,
-                context_id=contextId,
-                status=status,
-                page_size=pageSize,
-                page_token=pageToken,
-                history_length=historyLength,
-                status_timestamp_after=statusTimestampAfter,
-                include_artifacts=includeArtifacts,
+            return await self._guarded_rest(
+                lambda: self._rest_list_query(
+                    context_id=contextId,
+                    status=status,
+                    page_size=pageSize,
+                    page_token=pageToken,
+                    history_length=historyLength,
+                    status_timestamp_after=statusTimestampAfter,
+                    include_artifacts=includeArtifacts,
+                    tenant=tenant,
+                ),
+                headers,
             )
-            return await self._guarded_rest(self._rest_list_tasks(request))
 
         @router.route("GET", rest_route("/tasks/{task_id}"))
         async def rest_get_task(
             task_id: str,
             *,
-            historyLength: int | None = None,  # noqa: N803
+            historyLength: str | None = None,  # noqa: N803
             tenant: str | None = None,
+            headers: dict,
         ) -> Response | EventStream:
             del tenant
             task_id, action = _task_action(task_id)
             if action == "subscribe":
-                return await self._guarded_rest(self._rest_subscribe(task_id))
+                return await self._guarded_rest(
+                    lambda: self._rest_subscribe(task_id), headers
+                )
             if action is not None:
                 return rest_error_response(
                     A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
                 )
-            return await self._guarded_rest(self._rest_get_task(task_id, historyLength))
+            return await self._guarded_rest(
+                lambda: self._rest_get_task(
+                    task_id, _query_int(historyLength, "historyLength")
+                ),
+                headers,
+            )
 
         @router.route("POST", rest_route("/tasks/{task_id}"))
-        async def rest_task_action(task_id: str) -> Response | EventStream:
+        async def rest_task_action(
+            task_id: str, headers: dict
+        ) -> Response | EventStream:
             task_id, action = _task_action(task_id)
             if action == "cancel":
-                return await self._guarded_rest(self._rest_cancel(task_id))
+                return await self._guarded_rest(
+                    lambda: self._rest_cancel(task_id), headers
+                )
             if action == "subscribe":
-                return await self._guarded_rest(self._rest_subscribe(task_id))
+                return await self._guarded_rest(
+                    lambda: self._rest_subscribe(task_id), headers
+                )
             return rest_error_response(
                 A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
             )
 
         @router.route("POST", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
-        async def rest_create_push(task_id: str, data: dict[str, Any]) -> Response:
-            del task_id, data
-            return self._push_not_supported()
+        async def rest_create_push(task_id: str, headers: dict) -> Response:
+            del task_id
+            return self._rest_fixed_error(
+                A2AError(
+                    PUSH_NOTIFICATION_NOT_SUPPORTED,
+                    "Push notifications are not supported",
+                ),
+                headers,
+            )
 
         @router.route("GET", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
-        async def rest_list_push(task_id: str) -> Response:
+        async def rest_list_push(task_id: str, headers: dict) -> Response:
             del task_id
-            return self._push_not_supported()
+            return self._rest_fixed_error(
+                A2AError(
+                    PUSH_NOTIFICATION_NOT_SUPPORTED,
+                    "Push notifications are not supported",
+                ),
+                headers,
+            )
 
         @router.route(
             "GET", rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}")
         )
-        async def rest_get_push(task_id: str, config_id: str) -> Response:
+        async def rest_get_push(
+            task_id: str, config_id: str, headers: dict
+        ) -> Response:
             del task_id, config_id
-            return self._push_not_supported()
+            return self._rest_fixed_error(
+                A2AError(
+                    PUSH_NOTIFICATION_NOT_SUPPORTED,
+                    "Push notifications are not supported",
+                ),
+                headers,
+            )
 
         @router.route(
             "DELETE",
             rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
         )
-        async def rest_delete_push(task_id: str, config_id: str) -> Response:
+        async def rest_delete_push(
+            task_id: str, config_id: str, headers: dict
+        ) -> Response:
             del task_id, config_id
-            return self._push_not_supported()
+            return self._rest_fixed_error(
+                A2AError(
+                    PUSH_NOTIFICATION_NOT_SUPPORTED,
+                    "Push notifications are not supported",
+                ),
+                headers,
+            )
 
         @router.route("GET", rest_route("/extendedAgentCard"))
-        async def rest_extended_card() -> Response:
-            return rest_error_response(
+        async def rest_extended_card(headers: dict) -> Response:
+            return self._rest_fixed_error(
                 A2AError(
                     EXTENDED_AGENT_CARD_NOT_CONFIGURED,
                     "Extended agent card is not configured",
-                )
+                ),
+                headers,
             )
 
     @staticmethod
-    def _push_not_supported() -> Response:
-        return rest_error_response(
-            A2AError(
-                PUSH_NOTIFICATION_NOT_SUPPORTED,
-                "Push notifications are not supported",
+    def _version_error(headers: dict[bytes, bytes]) -> A2AError | None:
+        raw = headers.get(b"a2a-version")
+        if raw is None:
+            return None
+        value = raw.decode("latin-1").strip()
+        if not value:
+            value = "0.3"
+        parts = value.split(".")
+        if len(parts) == 3 and parts[2].isdigit():
+            value = ".".join(parts[:2])
+        if value != A2A_VERSION:
+            return A2AError(
+                VERSION_NOT_SUPPORTED,
+                f"A2A version {value!r} is not supported; "
+                f"supported version is {A2A_VERSION}",
             )
-        )
+        return None
 
-    async def _guarded_rest(self, operation):
+    def _rest_fixed_error(
+        self, error: A2AError, headers: dict[bytes, bytes]
+    ) -> Response:
+        return rest_error_response(self._version_error(headers) or error)
+
+    async def _guarded_rest(
+        self,
+        operation,
+        headers: dict[bytes, bytes] | None = None,
+    ):
+        if headers is not None:
+            error = self._version_error(headers)
+            if error is not None:
+                return rest_error_response(error)
         try:
-            return await operation
+            return await operation()
         except A2AError as error:
             return rest_error_response(error)
         except Exception:
@@ -623,6 +728,30 @@ class A2AExtension(ServiceExtension):
 
     async def _rest_list_tasks(self, request: ListTasksRequest) -> Response:
         return rest_response(await self._list_tasks(request))
+
+    async def _rest_list_query(
+        self,
+        *,
+        context_id: str | None,
+        status: str | None,
+        page_size: str | None,
+        page_token: str | None,
+        history_length: str | None,
+        status_timestamp_after: str | None,
+        include_artifacts: str | None,
+        tenant: str | None,
+    ) -> Response:
+        request = ListTasksRequest(
+            tenant=tenant,
+            context_id=context_id,
+            status=status,
+            page_size=_query_int(page_size, "pageSize"),
+            page_token=page_token,
+            history_length=_query_int(history_length, "historyLength"),
+            status_timestamp_after=status_timestamp_after,
+            include_artifacts=_query_bool(include_artifacts, "includeArtifacts"),
+        )
+        return await self._rest_list_tasks(request)
 
     async def _rest_cancel(self, task_id: str) -> Response:
         return rest_response(await self._cancel_task(task_id))

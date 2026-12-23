@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from msgflux.runtime.service.http import Response
+import msgspec
+from msgflux.runtime.service.http import EventStream, Response
+from msgflux.runtime.service.http.asgi import _MAX_BODY_BYTES
 
 from msgflux_a2a.protocols.a2a.codec import encode_json, sse_frame
 from msgflux_a2a.protocols.a2a.errors import (
@@ -24,6 +28,8 @@ from msgflux_a2a.protocols.a2a.errors import (
     A2AError,
 )
 from msgflux_a2a.protocols.a2a.types import A2A_JSON_MEDIA_TYPE, wire
+
+logger = logging.getLogger(__name__)
 
 REST_HEADERS = ((b"content-type", A2A_JSON_MEDIA_TYPE.encode("utf-8")),)
 
@@ -100,8 +106,77 @@ def rest_error_frame(error: A2AError) -> bytes:
     return sse_frame(rest_error_payload(error), event="error")
 
 
+class RestRequest:
+    """Read a REST JSON body after the host's ASGI routing stage.
+
+    The AgentService router decodes typed bodies before invoking handlers and
+    returns its native 422 envelope on failure. Returning this response object
+    lets the A2A REST binding parse the body itself, keeping the host body-size
+    limit while returning errors in the A2A ``google.rpc.Status`` envelope.
+    """
+
+    def __init__(
+        self,
+        callback: Callable[[Any], Awaitable[Response | EventStream]],
+        *,
+        headers: dict[bytes, bytes],
+    ) -> None:
+        self.callback = callback
+        self.headers = headers
+
+    async def _read_body(self, receive) -> bytes | None:
+        length = self.headers.get(b"content-length", b"0")
+        if not length.isdigit():
+            raise A2AError(INVALID_REQUEST, "Invalid Content-Length")
+        if int(length) > _MAX_BODY_BYTES:
+            raise A2AError(INVALID_REQUEST, "Request body is too large")
+        chunks: bytearray | None = None
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return None
+            chunk = message.get("body", b"")
+            if (len(chunks) if chunks is not None else 0) + len(
+                chunk
+            ) > _MAX_BODY_BYTES:
+                raise A2AError(INVALID_REQUEST, "Request body is too large")
+            if chunks is None:
+                if not message.get("more_body"):
+                    return bytes(chunk)
+                chunks = bytearray(chunk)
+            else:
+                chunks.extend(chunk)
+            if not message.get("more_body"):
+                return bytes(chunks)
+
+    async def send(self, receive, send) -> None:
+        try:
+            raw = await self._read_body(receive)
+        except A2AError as error:
+            await rest_error_response(error).send(receive, send)
+            return
+        if raw is None:
+            return
+        try:
+            data = msgspec.json.decode(raw)
+        except (msgspec.DecodeError, TypeError, ValueError):
+            await rest_error_response(
+                A2AError(INVALID_REQUEST, "Invalid JSON payload")
+            ).send(receive, send)
+            return
+        try:
+            response = await self.callback(data)
+        except A2AError as error:
+            response = rest_error_response(error)
+        except Exception:
+            logger.exception("A2A REST request body dispatch failed")
+            response = rest_error_response(A2AError(INTERNAL_ERROR, "Internal error"))
+        await response.send(receive, send)
+
+
 __all__ = [
     "REST_HEADERS",
+    "RestRequest",
     "rest_error_frame",
     "rest_error_payload",
     "rest_error_response",

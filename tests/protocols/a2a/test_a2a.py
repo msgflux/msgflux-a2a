@@ -293,6 +293,98 @@ async def test_rest_binding_streaming():
 
 
 @pytest.mark.asyncio
+async def test_version_header_validation_in_both_bindings():
+    agent = _agent()
+    async with _harness(agent) as (_service, client, _extension):
+        base = f"{client.base_url}/a2a"
+        auth = {"Authorization": "Bearer secret"}
+        async with httpx2.AsyncClient(headers=auth) as http:
+            for version in ("", "0.3", "99.0"):
+                bad_rest = await http.get(
+                    f"{base}/tasks",
+                    headers={"A2A-Version": version},
+                )
+                assert bad_rest.status_code == 400
+                assert bad_rest.headers["content-type"].startswith(
+                    "application/a2a+json"
+                )
+                error = bad_rest.json()["error"]
+                assert error["code"] == 400
+                assert error["status"] == "FAILED_PRECONDITION"
+                assert error["details"][0]["reason"] == "VERSION_NOT_SUPPORTED"
+
+            ok_rest = await http.get(f"{base}/tasks", headers={"A2A-Version": "1.0"})
+            assert ok_rest.status_code == 200
+
+            rpc_payload = {
+                "jsonrpc": "2.0",
+                "id": "version-check",
+                "method": "ListTasks",
+                "params": {},
+            }
+            bad_rpc = await http.post(
+                base,
+                json=rpc_payload,
+                headers={"A2A-Version": "99.0"},
+            )
+            assert bad_rpc.status_code == 200
+            rpc_error = bad_rpc.json()["error"]
+            assert rpc_error["code"] == -32009
+            assert bad_rpc.json()["id"] == "version-check"
+
+            ok_rpc = await http.post(
+                base,
+                json=rpc_payload,
+                headers={"A2A-Version": "1.0"},
+            )
+            assert ok_rpc.status_code == 200
+            assert "result" in ok_rpc.json()
+
+
+@pytest.mark.asyncio
+async def test_rest_decode_errors_use_a2a_envelope():
+    agent = _agent()
+    async with _harness(agent) as (_service, client, _extension):
+        base = f"{client.base_url}/a2a"
+        headers = {
+            "Authorization": "Bearer secret",
+            "A2A-Version": "1.0",
+        }
+        async with httpx2.AsyncClient(headers=headers) as http:
+            bad_query = await http.get(
+                f"{base}/tasks",
+                params={"pageSize": "abc"},
+            )
+            assert bad_query.status_code == 400
+            assert bad_query.headers["content-type"].startswith("application/a2a+json")
+            query_error = bad_query.json()["error"]
+            assert query_error["code"] == 400
+            assert query_error["status"] == "INVALID_ARGUMENT"
+            assert query_error["details"][0]["reason"] == "INVALID_PARAMS"
+
+            bad_history = await http.get(
+                f"{base}/tasks/missing",
+                params={"historyLength": "abc"},
+            )
+            assert bad_history.status_code == 400
+            assert (
+                bad_history.json()["error"]["details"][0]["reason"] == "INVALID_PARAMS"
+            )
+
+            bad_json = await http.post(
+                f"{base}/message:send",
+                content=b"{not-json",
+                headers={"content-type": "application/a2a+json"},
+            )
+            assert bad_json.status_code == 400
+            assert bad_json.headers["content-type"].startswith("application/a2a+json")
+            json_error = bad_json.json()["error"]
+            assert json_error["code"] == 400
+            assert json_error["status"] == "INVALID_ARGUMENT"
+            assert json_error["details"][0]["reason"] == "INVALID_REQUEST"
+
+
+@pytest.mark.asyncio
 async def test_stream_message_and_subscribe_terminal_task():
     agent = _agent("hello stream")
     async with _harness(agent) as (_service, client, _extension):
