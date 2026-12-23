@@ -18,9 +18,7 @@ from msgflux_a2a.types import (
 class A2AAgent:
     """Query a remote A2A agent and return its text response.
 
-    Use an instance in an Agent's ``tools`` list. The class is a normal
-    callable with ``__call__`` and ``acall``; it does not inherit from
-    ``nn.Tool``.
+    Use an instance in an Agent's ``tools`` list.
     """
 
     def __init__(
