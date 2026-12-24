@@ -38,6 +38,7 @@ from msgflux_a2a.protocols.a2a.types import (
 )
 
 _DEFAULT_TIMEOUT = 30.0
+_DEFAULT_MAX_EVENT_SIZE = 16 * 1024 * 1024
 _STREAM_TIMEOUT = httpx2.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
 
 
@@ -53,6 +54,22 @@ def _headers(
     if token:
         result.setdefault("Authorization", f"Bearer {token}")
     return result
+
+
+def _new_http_client(timeout: float) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        timeout=timeout,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
+def _validate_max_event_size(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("`max_event_size` must be a positive integer or None")
+    return value
 
 
 def _rpc_url_from_card(card: AgentCard, base_url: str) -> str:
@@ -145,6 +162,7 @@ class A2AClient:
         headers: Mapping[str, str] | None = None,
         rpc_url: str | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
+        max_event_size: int | None = _DEFAULT_MAX_EVENT_SIZE,
         client: httpx2.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -152,6 +170,7 @@ class A2AClient:
         self.token = token
         self.headers = dict(headers or {})
         self.timeout = timeout
+        self.max_event_size = _validate_max_event_size(max_event_size)
         self._client = client
         self._owns_client = client is None
         self._card: AgentCard | None = None
@@ -164,6 +183,7 @@ class A2AClient:
         token: str | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
+        max_event_size: int | None = _DEFAULT_MAX_EVENT_SIZE,
         client: httpx2.AsyncClient | None = None,
         allow_cross_origin: bool = False,
     ) -> A2AClient:
@@ -176,8 +196,9 @@ class A2AClient:
         """
         if not isinstance(allow_cross_origin, bool):
             raise TypeError("`allow_cross_origin` must be a boolean")
+        max_event_size = _validate_max_event_size(max_event_size)
         owned = client is None
-        http = client if client is not None else httpx2.AsyncClient(timeout=timeout)
+        http = client if client is not None else _new_http_client(timeout)
         try:
             card = await _fetch_card(
                 http,
@@ -201,6 +222,7 @@ class A2AClient:
             headers=headers,
             rpc_url=rpc_url,
             timeout=timeout,
+            max_event_size=max_event_size,
             client=client,
         )
         client_instance._card = card
@@ -208,7 +230,7 @@ class A2AClient:
 
     def _http(self) -> httpx2.AsyncClient:
         if self._client is None:
-            self._client = httpx2.AsyncClient(timeout=self.timeout)
+            self._client = _new_http_client(self.timeout)
             self._owns_client = True
         return self._client
 
@@ -286,7 +308,7 @@ class A2AClient:
                     accept="text/event-stream",
                 ),
                 timeout=_STREAM_TIMEOUT,
-                max_event_size=None,
+                max_event_size=self.max_event_size,
             ) as source:
                 await self._raise_for_status(source.response)
                 async for sse in source:

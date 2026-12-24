@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sqlite3
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
@@ -31,6 +32,7 @@ from msgflux_a2a import (
     TaskState,
     get_task_text,
 )
+from msgflux_a2a.protocols.a2a.auth import HarnessTokenAuth
 from msgflux_a2a.protocols.a2a.errors import (
     CONTENT_TYPE_NOT_SUPPORTED,
     INVALID_PARAMS,
@@ -62,9 +64,22 @@ def _agent(text="hello from agent"):
 
 
 @asynccontextmanager
-async def _harness(agent, *, extension_kwargs=None):
+async def _harness(
+    agent=None,
+    *,
+    agent_factory=None,
+    extension_kwargs=None,
+    client_token=None,
+):
+    if client_token is None:
+        client_token = "secret"
     service = AgentService(store=SQLiteServiceStore())
-    service.register("main", lambda _thread_id: AgentSession(agent))
+    if agent_factory is None:
+        if agent is None:
+            raise ValueError("provide an agent or agent_factory")
+        service.register("main", lambda _thread_id: AgentSession(agent))
+    else:
+        service.register("main", agent_factory)
     extension = A2AExtension(agent_id="main", **(extension_kwargs or {}))
     app = create_service_app(service, token="secret", extensions=[extension])
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -88,7 +103,7 @@ async def _harness(agent, *, extension_kwargs=None):
             await server_task
         await asyncio.sleep(0.01)
     url = f"http://127.0.0.1:{port}"
-    client = await A2AClient.discover(url, token="secret")
+    client = await A2AClient.discover(url, token=client_token)
     try:
         yield service, client, extension
     finally:
@@ -779,3 +794,473 @@ def test_entry_point_exposes_a2a_service_extension():
     extension = catalog.create("a2a")
     assert isinstance(extension, A2AExtension)
     assert extension.name == "a2a"
+
+
+@pytest.mark.asyncio
+async def test_harness_auth_isolates_tasks_contexts_and_admin_api():
+    def agent_factory(_thread_id):
+        return AgentSession(_agent("hello"))
+
+    extension_kwargs = {
+        "tokens": {
+            "harness-a": "token-a",
+            "harness-b": "token-b",
+        }
+    }
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs=extension_kwargs,
+    ) as (_service, admin_client, _extension):
+        card = await admin_client.get_agent_card()
+        assert card.security_schemes == {
+            "bearerAuth": {"httpAuthSecurityScheme": {"scheme": "Bearer"}}
+        }
+        assert card.security_requirements == [{"schemes": {"bearerAuth": {"list": []}}}]
+        async with httpx2.AsyncClient() as anonymous:
+            public_card = await anonymous.get(
+                f"{admin_client.base_url}/.well-known/agent-card.json"
+            )
+            assert public_card.status_code == 200
+            assert "token-a" not in public_card.text
+            assert "secret" not in public_card.text
+
+        harness_a = await A2AClient.discover(admin_client.base_url, token="token-a")
+        harness_b = await A2AClient.discover(admin_client.base_url, token="token-b")
+        try:
+            task_a = await harness_a.send_message(
+                "hello", message_id="harness-a-message"
+            )
+            task_b = await harness_b.send_message(
+                "hello", message_id="harness-b-message"
+            )
+            assert task_a.id != task_b.id
+            assert task_a.status.state == TaskState.COMPLETED
+            assert task_b.status.state == TaskState.COMPLETED
+
+            with pytest.raises(A2AError) as missing:
+                await harness_b.get_task(task_a.id)
+            assert missing.value.code == TASK_NOT_FOUND
+
+            listed_b = await harness_b.list_tasks()
+            assert listed_b.total_size == 1
+            assert listed_b.tasks[0].id == task_b.id
+            listed_a_context = await harness_b.list_tasks(context_id=task_a.context_id)
+            assert listed_a_context.total_size == 0
+            assert listed_a_context.tasks == []
+            listed_a = await harness_a.list_tasks()
+            assert {task.id for task in listed_a.tasks} == {task_a.id}
+
+            with pytest.raises(A2AError) as cancel_error:
+                await harness_b.cancel_task(task_a.id)
+            assert cancel_error.value.code == TASK_NOT_FOUND
+
+            with pytest.raises(A2AError) as subscribe_error:
+                await harness_b._rpc("SubscribeToTask", {"id": task_a.id})
+            assert subscribe_error.value.code == TASK_NOT_FOUND
+
+            with pytest.raises(A2AError) as context_error:
+                await harness_b.send_message(
+                    "hello",
+                    context_id=task_a.context_id,
+                    message_id="harness-b-intrusion",
+                )
+            assert context_error.value.code == INVALID_PARAMS
+
+            rest_headers = {
+                "Authorization": "Bearer token-b",
+                "A2A-Version": "1.0",
+            }
+            async with httpx2.AsyncClient(headers=rest_headers) as http:
+                rest_get = await http.get(
+                    f"{admin_client.base_url}/a2a/tasks/{task_a.id}"
+                )
+                assert rest_get.status_code == 404
+                assert (
+                    rest_get.json()["error"]["details"][0]["reason"] == "TASK_NOT_FOUND"
+                )
+                rest_cancel = await http.post(
+                    f"{admin_client.base_url}/a2a/tasks/{task_a.id}:cancel"
+                )
+                assert rest_cancel.status_code == 404
+                assert (
+                    rest_cancel.json()["error"]["details"][0]["reason"]
+                    == "TASK_NOT_FOUND"
+                )
+                rest_subscribe = await http.post(
+                    f"{admin_client.base_url}/a2a/tasks/{task_a.id}:subscribe"
+                )
+                assert rest_subscribe.status_code == 404
+                assert (
+                    rest_subscribe.json()["error"]["details"][0]["reason"]
+                    == "TASK_NOT_FOUND"
+                )
+                rest_subscribe_get = await http.get(
+                    f"{admin_client.base_url}/a2a/tasks/{task_a.id}:subscribe"
+                )
+                assert rest_subscribe_get.status_code == 404
+                rest_intrude = await http.post(
+                    f"{admin_client.base_url}/a2a/message:send",
+                    json={
+                        "message": {
+                            "messageId": "rest-intrusion",
+                            "contextId": task_a.context_id,
+                            "role": "ROLE_USER",
+                            "parts": [{"text": "hello"}],
+                        }
+                    },
+                )
+                assert rest_intrude.status_code == 400
+                assert (
+                    rest_intrude.json()["error"]["details"][0]["reason"]
+                    == "INVALID_PARAMS"
+                )
+                rest_list = await http.get(f"{admin_client.base_url}/a2a/tasks")
+                assert rest_list.status_code == 200
+                assert {item["id"] for item in rest_list.json()["tasks"]} == {task_b.id}
+
+            with pytest.raises(A2AClientError):
+                await admin_client.list_tasks()
+
+            async with httpx2.AsyncClient(
+                headers={"Authorization": "Bearer token-a"}
+            ) as http:
+                denied = await http.get(f"{admin_client.base_url}/v1/agents")
+                assert denied.status_code == 401
+            async with httpx2.AsyncClient(
+                headers={"Authorization": "Bearer secret"}
+            ) as http:
+                native = await http.get(f"{admin_client.base_url}/v1/agents")
+                assert native.status_code == 200
+                assert native.json() == {"agents": ["main"]}
+        finally:
+            await harness_a.close()
+            await harness_b.close()
+
+
+@pytest.mark.asyncio
+async def test_harness_token_rotation_preserves_task_ownership(tmp_path):
+    store_path = tmp_path / "a2a-auth.sqlite3"
+
+    def agent_factory(_thread_id):
+        return AgentSession(_agent("hello"))
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs={
+            "tokens": {"harness-a": "old-token"},
+            "store_path": str(store_path),
+        },
+    ) as (_service, admin_client, _extension):
+        old_client = await A2AClient.discover(admin_client.base_url, token="old-token")
+        try:
+            task = await old_client.send_message("hello", message_id="rotate-1")
+        finally:
+            await old_client.close()
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs={
+            "tokens": {"harness-a": "new-token"},
+            "store_path": str(store_path),
+        },
+    ) as (_service, admin_client, _extension):
+        old_client = await A2AClient.discover(admin_client.base_url, token="old-token")
+        try:
+            with pytest.raises(A2AClientError):
+                await old_client.list_tasks()
+        finally:
+            await old_client.close()
+
+        new_client = await A2AClient.discover(admin_client.base_url, token="new-token")
+        try:
+            persisted = await new_client.get_task(task.id)
+            assert persisted.status.state == TaskState.COMPLETED
+            assert get_task_text(persisted) == "hello"
+        finally:
+            await new_client.close()
+
+
+def test_task_store_scopes_principals_and_contexts(tmp_path):
+    store = SQLiteTaskStore(tmp_path / "a2a-principals.sqlite3")
+    try:
+        task = Task(
+            id="task-principal",
+            context_id="shared-context",
+            status=TaskStatus(state=TaskState.COMPLETED),
+        )
+        record = store.save(
+            task,
+            thread_id="a2a:shared-context",
+            run_id="task-principal",
+            request_id="message-principal",
+            principal="harness-a",
+        )
+        assert record.principal == "harness-a"
+        assert store.get(task.id, principal="harness-a") is not None
+        assert store.get(task.id, principal="harness-b") is None
+        assert (
+            store.get_by_request(
+                "a2a:shared-context",
+                "message-principal",
+                principal="harness-b",
+            )
+            is None
+        )
+        assert (
+            store.get_by_request_id(
+                "message-principal",
+                principal="harness-b",
+            )
+            is None
+        )
+        assert store.list_records(principal="harness-b") == []
+        assert store.claim_context("shared-context", "harness-a") is True
+        assert store.claim_context("shared-context", "harness-b") is False
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_message_id_replay_lookup_is_scoped_by_principal():
+    def agent_factory(_thread_id):
+        return AgentSession(_agent("hello"))
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs={"tokens": {"harness-a": "token-a", "harness-b": "token-b"}},
+    ) as (_service, admin_client, _extension):
+        harness_a = await A2AClient.discover(admin_client.base_url, token="token-a")
+        harness_b = await A2AClient.discover(admin_client.base_url, token="token-b")
+        try:
+            task_a = await harness_a.send_message("hello", message_id="shared-id")
+            task_b = await harness_b.send_message("hello", message_id="shared-id")
+            assert task_a.id != task_b.id
+            assert task_a.context_id != task_b.context_id
+            replay_a = await harness_a.send_message("hello", message_id="shared-id")
+            assert replay_a.id == task_a.id
+            with pytest.raises(A2AError) as conflict_b:
+                await harness_b.send_message("different", message_id="shared-id")
+            assert conflict_b.value.code == INVALID_PARAMS
+        finally:
+            await harness_a.close()
+            await harness_b.close()
+
+
+@pytest.mark.asyncio
+async def test_private_agent_card_requires_harness_token():
+    def agent_factory(_thread_id):
+        return AgentSession(_agent("hello"))
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs={
+            "tokens": {"harness-a": "token-a"},
+            "public_card": False,
+        },
+        client_token="token-a",
+    ) as (_service, _admin_client, _extension):
+        base_url = _admin_client.base_url
+        async with httpx2.AsyncClient() as anonymous:
+            denied = await anonymous.get(f"{base_url}/.well-known/agent-card.json")
+            assert denied.status_code == 401
+            allowed = await anonymous.get(
+                f"{base_url}/.well-known/agent-card.json",
+                headers={"Authorization": "Bearer token-a"},
+            )
+            assert allowed.status_code == 200
+            assert allowed.json()["securityRequirements"] == [
+                {"schemes": {"bearerAuth": {"list": []}}}
+            ]
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "http://agent.example",
+        "ftp://agent.example",
+        "https://user:pass@agent.example",
+        "https://agent.example?tenant=1",
+        "https://agent.example#frag",
+        "not-a-url",
+        "https://agent.example:0",
+    ],
+)
+def test_extension_rejects_insecure_or_malformed_public_url(public_url):
+    with pytest.raises(ValueError):
+        A2AExtension(agent_id="main", public_url=public_url)
+
+
+def test_extension_accepts_loopback_http_and_remote_https_public_urls():
+    local = A2AExtension(agent_id="main", public_url="http://127.0.0.1:8765/")
+    assert local.public_url == "http://127.0.0.1:8765"
+    remote = A2AExtension(agent_id="main", public_url="https://agent.example/a2a/")
+    assert remote.public_url == "https://agent.example/a2a"
+
+
+def test_harness_token_auth_validation_and_header_parsing():
+    with pytest.raises(ValueError, match="tokens"):
+        HarnessTokenAuth({})
+    with pytest.raises(ValueError, match="unique"):
+        HarnessTokenAuth({"harness-a": "same", "harness-b": "same"})
+    with pytest.raises(ValueError, match="whitespace"):
+        HarnessTokenAuth({"harness-a": "token with space"})
+    with pytest.raises(ValueError, match="non-empty"):
+        HarnessTokenAuth({"harness-a": "token-a", "": "token-b"})
+
+    auth = HarnessTokenAuth({"harness-a": "token-a"})
+    assert auth.authenticate({b"authorization": b"Bearer token-a"}).id == "harness-a"
+    assert auth.authenticate({b"authorization": b"bearer token-a"}).id == "harness-a"
+    assert auth.authenticate({b"authorization": b"Bearer  token-a"}) is None
+    assert auth.authenticate({b"authorization": b"Bearer token-a "}) is None
+    assert auth.authenticate({b"authorization": b"Bearer token-a extra"}) is None
+    assert auth.authenticate({b"authorization": b"Basic token-a"}) is None
+    assert auth.authenticate({}) is None
+
+
+def test_store_migrates_pre_principal_schema(tmp_path):
+    import msgspec
+
+    path = tmp_path / "a2a-pre-principal.sqlite3"
+    task = Task(
+        id="pre-principal",
+        context_id="pre-context",
+        status=TaskStatus(state=TaskState.COMPLETED),
+    )
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE a2a_tasks (
+                task_id TEXT PRIMARY KEY,
+                context_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_json TEXT NOT NULL,
+                request_hash TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX a2a_tasks_request
+                ON a2a_tasks(thread_id, request_id);
+            CREATE INDEX a2a_tasks_request_id
+                ON a2a_tasks(request_id);
+            CREATE INDEX a2a_tasks_context
+                ON a2a_tasks(context_id, updated_at DESC);
+            """
+        )
+        connection.execute(
+            "INSERT INTO a2a_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task.id,
+                task.context_id,
+                f"a2a:{task.context_id}",
+                task.id,
+                "pre-message",
+                task.status.state,
+                msgspec.json.encode(task).decode("utf-8"),
+                "request-hash",
+                1.0,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    store = SQLiteTaskStore(path)
+    try:
+        record = store.get(task.id, principal="service")
+        assert record is not None
+        assert record.principal == "service"
+        assert record.request_hash == "request-hash"
+        assert store.list_records(principal="service") == [record]
+        assert store.claim_context("pre-context", "service") is True
+    finally:
+        store.close()
+
+
+def test_store_preserves_legacy_tasks_for_service_and_owner_immutable(tmp_path):
+    path = tmp_path / "a2a-legacy.sqlite3"
+    store = SQLiteTaskStore(path)
+    task = Task(
+        id="legacy-task",
+        context_id="legacy-context",
+        status=TaskStatus(state=TaskState.COMPLETED),
+    )
+    store.save(
+        task,
+        thread_id="a2a:legacy-context",
+        run_id="legacy-task",
+        request_id="legacy-message",
+    )
+    store.close()
+
+    reopened = SQLiteTaskStore(path)
+    try:
+        record = reopened.get("legacy-task", principal="service")
+        assert record is not None
+        assert record.principal == "service"
+        assert reopened.get("legacy-task", principal="harness-a") is None
+        assert reopened.claim_context("legacy-context", "harness-a") is False
+        assert reopened.claim_context("legacy-context", "service") is True
+
+        saved = reopened.save(
+            task,
+            thread_id="a2a:legacy-context",
+            run_id="legacy-task",
+            request_id="legacy-message",
+            principal="harness-a",
+        )
+        assert saved.principal == "service"
+        assert reopened.get("legacy-task", principal="harness-a") is None
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_owned_client_ignores_ambient_proxy_and_redirects():
+    client = A2AClient("http://127.0.0.1:1")
+    try:
+        http = client._http()
+        assert http.trust_env is False
+        assert http.follow_redirects is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_enforces_max_event_size():
+    event = (
+        b'data: {"jsonrpc":"2.0","id":1,"result":{"statusUpdate":'
+        b'{"taskId":"t","contextId":"c","status":'
+        b'{"state":"TASK_STATE_WORKING"}}}}\n\n'
+    )
+
+    def handler(_request):
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=event,
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+        client = A2AClient(
+            "https://agent.example",
+            token="secret",
+            max_event_size=32,
+            client=http,
+        )
+        with pytest.raises(A2AClientError, match="stream failed"):
+            async for _event in client.stream_message("hello"):
+                pass
+
+
+def test_client_validates_max_event_size():
+    with pytest.raises(ValueError, match="max_event_size"):
+        A2AClient("http://example.test", max_event_size=0)
+    with pytest.raises(ValueError, match="max_event_size"):
+        A2AClient("http://example.test", max_event_size=True)  # type: ignore[arg-type]
+    client = A2AClient("http://example.test")
+    assert client.max_event_size == 16 * 1024 * 1024
+    unlimited = A2AClient("http://example.test", max_event_size=None)
+    assert unlimited.max_event_size is None
