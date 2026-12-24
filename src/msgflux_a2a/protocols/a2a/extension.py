@@ -131,6 +131,21 @@ def _query_bool(value: str | None, name: str) -> bool | None:
     raise A2AError(INVALID_PARAMS, f"`{name}` must be a boolean")
 
 
+def _require_persistent_store_path(store_path: str | None) -> None:
+    if store_path is None:
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+    if isinstance(store_path, str) and not store_path.strip():
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+    if str(store_path).strip() == ":memory:":
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+
+
 def _validate_public_url(value: str | None) -> str | None:
     if value is None:
         return None
@@ -258,6 +273,8 @@ class A2AExtension(ServiceExtension):
         if not isinstance(public_card, bool):
             raise TypeError("`public_card` must be a boolean")
         self._token_auth = HarnessTokenAuth(tokens) if tokens is not None else None
+        if self._token_auth is not None:
+            _require_persistent_store_path(store_path)
         self.public_card = public_card
         self.service = None
         self._store: SQLiteTaskStore | None = None

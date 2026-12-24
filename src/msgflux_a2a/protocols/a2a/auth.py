@@ -7,6 +7,8 @@ from collections.abc import Mapping
 
 from msgflux.runtime.service.http import AuthIdentity
 
+from msgflux_a2a.protocols.a2a.principals import RESERVED_PRINCIPALS
+
 
 class HarnessTokenAuth:
     """Authenticate opaque harness bearer tokens to stable identities."""
@@ -19,6 +21,11 @@ class HarnessTokenAuth:
         for harness_id, token in tokens.items():
             if not isinstance(harness_id, str) or not harness_id.strip():
                 raise ValueError("Harness ids must be non-empty strings")
+            if harness_id in RESERVED_PRINCIPALS:
+                raise ValueError(
+                    f"Harness id {harness_id!r} is reserved for the "
+                    "administrative service route"
+                )
             if (
                 not isinstance(token, str)
                 or not token

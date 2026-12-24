@@ -797,7 +797,7 @@ def test_entry_point_exposes_a2a_service_extension():
 
 
 @pytest.mark.asyncio
-async def test_harness_auth_isolates_tasks_contexts_and_admin_api():
+async def test_harness_auth_isolates_tasks_contexts_and_admin_api(tmp_path):
     def agent_factory(_thread_id):
         return AgentSession(_agent("hello"))
 
@@ -805,7 +805,8 @@ async def test_harness_auth_isolates_tasks_contexts_and_admin_api():
         "tokens": {
             "harness-a": "token-a",
             "harness-b": "token-b",
-        }
+        },
+        "store_path": str(tmp_path / "a2a-isolation.sqlite3"),
     }
     async with _harness(
         agent_factory=agent_factory,
@@ -937,6 +938,71 @@ async def test_harness_auth_isolates_tasks_contexts_and_admin_api():
             await harness_b.close()
 
 
+@pytest.mark.parametrize("store_path", [None, "", "   ", ":memory:"])
+def test_multi_harness_requires_persistent_store_path(store_path):
+    kwargs = {"tokens": {"harness-a": "token-a"}}
+    if store_path is not None:
+        kwargs["store_path"] = store_path
+    with pytest.raises(ValueError, match="store_path"):
+        A2AExtension(agent_id="main", **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_harness_context_ownership_survives_restart(tmp_path):
+    store_path = tmp_path / "a2a-restart.sqlite3"
+    extension_kwargs = {
+        "tokens": {"harness-a": "token-a", "harness-b": "token-b"},
+        "store_path": str(store_path),
+    }
+
+    def agent_factory(_thread_id):
+        return AgentSession(_agent("hello"))
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs=extension_kwargs,
+    ) as (_service, admin_client, _extension):
+        harness_a = await A2AClient.discover(admin_client.base_url, token="token-a")
+        try:
+            task = await harness_a.send_message("hello", message_id="restart-context-1")
+            assert task.status.state == TaskState.COMPLETED
+        finally:
+            await harness_a.close()
+
+    async with _harness(
+        agent_factory=agent_factory,
+        extension_kwargs=extension_kwargs,
+    ) as (_service, admin_client, _extension):
+        harness_a = await A2AClient.discover(admin_client.base_url, token="token-a")
+        harness_b = await A2AClient.discover(admin_client.base_url, token="token-b")
+        try:
+            with pytest.raises(A2AError) as context_error:
+                await harness_b.send_message(
+                    "intrude",
+                    context_id=task.context_id,
+                    message_id="restart-context-intrude",
+                )
+            assert context_error.value.code == INVALID_PARAMS
+            listed_b = await harness_b.list_tasks(context_id=task.context_id)
+            assert listed_b.total_size == 0
+            with pytest.raises(A2AError) as get_error:
+                await harness_b.get_task(task.id)
+            assert get_error.value.code == TASK_NOT_FOUND
+
+            resumed = await harness_a.send_message(
+                "follow-up",
+                context_id=task.context_id,
+                message_id="restart-context-2",
+            )
+            assert resumed.context_id == task.context_id
+            assert resumed.id != task.id
+            fetched = await harness_a.get_task(task.id)
+            assert fetched.status.state == TaskState.COMPLETED
+        finally:
+            await harness_a.close()
+            await harness_b.close()
+
+
 @pytest.mark.asyncio
 async def test_harness_token_rotation_preserves_task_ownership(tmp_path):
     store_path = tmp_path / "a2a-auth.sqlite3"
@@ -1021,13 +1087,16 @@ def test_task_store_scopes_principals_and_contexts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_message_id_replay_lookup_is_scoped_by_principal():
+async def test_message_id_replay_lookup_is_scoped_by_principal(tmp_path):
     def agent_factory(_thread_id):
         return AgentSession(_agent("hello"))
 
     async with _harness(
         agent_factory=agent_factory,
-        extension_kwargs={"tokens": {"harness-a": "token-a", "harness-b": "token-b"}},
+        extension_kwargs={
+            "tokens": {"harness-a": "token-a", "harness-b": "token-b"},
+            "store_path": str(tmp_path / "a2a-replay.sqlite3"),
+        },
     ) as (_service, admin_client, _extension):
         harness_a = await A2AClient.discover(admin_client.base_url, token="token-a")
         harness_b = await A2AClient.discover(admin_client.base_url, token="token-b")
@@ -1047,7 +1116,7 @@ async def test_message_id_replay_lookup_is_scoped_by_principal():
 
 
 @pytest.mark.asyncio
-async def test_private_agent_card_requires_harness_token():
+async def test_private_agent_card_requires_harness_token(tmp_path):
     def agent_factory(_thread_id):
         return AgentSession(_agent("hello"))
 
@@ -1056,6 +1125,7 @@ async def test_private_agent_card_requires_harness_token():
         extension_kwargs={
             "tokens": {"harness-a": "token-a"},
             "public_card": False,
+            "store_path": str(tmp_path / "a2a-private-card.sqlite3"),
         },
         client_token="token-a",
     ) as (_service, _admin_client, _extension):
@@ -1106,6 +1176,8 @@ def test_harness_token_auth_validation_and_header_parsing():
         HarnessTokenAuth({"harness-a": "token with space"})
     with pytest.raises(ValueError, match="non-empty"):
         HarnessTokenAuth({"harness-a": "token-a", "": "token-b"})
+    with pytest.raises(ValueError, match="reserved"):
+        HarnessTokenAuth({"service": "token-service"})
 
     auth = HarnessTokenAuth({"harness-a": "token-a"})
     assert auth.authenticate({b"authorization": b"Bearer token-a"}).id == "harness-a"
@@ -1203,6 +1275,14 @@ def test_store_preserves_legacy_tasks_for_service_and_owner_immutable(tmp_path):
         assert reopened.get("legacy-task", principal="harness-a") is None
         assert reopened.claim_context("legacy-context", "harness-a") is False
         assert reopened.claim_context("legacy-context", "service") is True
+        with pytest.raises(ValueError, match="reserved"):
+            HarnessTokenAuth({"service": "token-service"})
+        with pytest.raises(ValueError, match="reserved"):
+            A2AExtension(
+                agent_id="main",
+                tokens={"service": "token-service"},
+                store_path=str(path),
+            )
 
         saved = reopened.save(
             task,

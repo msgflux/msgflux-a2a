@@ -90,6 +90,11 @@ options = { agent_id = "main", store_path = "~/.msgflux/runtime/a2a.sqlite3", to
 - Tokens must be non-empty and unique. Rotating a token changes only the
   harness credential; its identity and access to existing tasks and contexts
   remain stable. Removing an identity revokes its token immediately.
+- `store_path` is required when `tokens` is configured: context and task
+  ownership must survive restarts. The in-memory default (`:memory:` or an
+  omitted path) is rejected in multi-harness mode.
+- The harness id `service` is reserved for the administrative service route
+  and for migrated legacy tasks, so it cannot be assigned to a harness token.
 - A2A tokens authorize only A2A routes. They cannot call the native `/v1`
   administrative AgentService API. The service token remains for the native
   API and cannot call A2A routes while `tokens` is configured.

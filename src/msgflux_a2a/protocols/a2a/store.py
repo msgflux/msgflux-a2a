@@ -12,6 +12,7 @@ import msgspec
 from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.utils.time import parse_utc_timestamp
 
+from msgflux_a2a.protocols.a2a.principals import SERVICE_PRINCIPAL
 from msgflux_a2a.protocols.a2a.types import Task
 
 _CREATE_TABLES = """\
@@ -116,12 +117,14 @@ class SQLiteTaskStore:
                 "ON a2a_tasks(principal, updated_at DESC)"
             )
             # Tasks written before per-harness auth belonged to the administrative
-            # service token route, whose core identity id is "service".
+            # service token route, whose core identity id is SERVICE_PRINCIPAL.
             self._connection.execute(
-                "UPDATE a2a_tasks SET principal='service' WHERE principal=''"
+                "UPDATE a2a_tasks SET principal=? WHERE principal=''",
+                (SERVICE_PRINCIPAL,),
             )
             self._connection.execute(
-                "UPDATE a2a_contexts SET principal='service' WHERE principal=''"
+                "UPDATE a2a_contexts SET principal=? WHERE principal=''",
+                (SERVICE_PRINCIPAL,),
             )
             self._connection.commit()
         except BaseException:
