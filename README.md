@@ -20,7 +20,7 @@ uv pip install -e "../msgflux[service]"
 uv pip install -e .
 ```
 
-Requires `msgflux>=1.0.0rc7`, which includes the service extension API and raw query route access.
+Requires `msgflux>=1.0.0rc8`, which includes the service extension API, raw query route access, and route-level authentication policies.
 
 ## Expose a msgflux Agent as an A2A Server
 
