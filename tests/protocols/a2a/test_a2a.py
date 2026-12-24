@@ -397,6 +397,20 @@ async def test_rest_decode_errors_use_a2a_envelope():
                 bad_history.json()["error"]["details"][0]["reason"] == "INVALID_PARAMS"
             )
 
+            fields_64 = [(f"k{index}", str(index)) for index in range(64)]
+            accepted = await http.get(f"{base}/tasks", params=fields_64)
+            assert accepted.status_code == 200
+            too_many = await http.get(
+                f"{base}/tasks",
+                params=[*fields_64, ("extra", "1")],
+            )
+            assert too_many.status_code == 400
+            assert too_many.headers["content-type"].startswith("application/a2a+json")
+            limit_error = too_many.json()["error"]
+            assert limit_error["code"] == 400
+            assert limit_error["status"] == "INVALID_ARGUMENT"
+            assert limit_error["details"][0]["reason"] == "INVALID_REQUEST"
+
             bad_json = await http.post(
                 f"{base}/message:send",
                 content=b"{not-json",

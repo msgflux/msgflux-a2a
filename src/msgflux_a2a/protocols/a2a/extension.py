@@ -41,7 +41,7 @@ from msgflux_a2a.protocols.a2a.errors import (
 )
 from msgflux_a2a.protocols.a2a.rest import (
     RestRequest,
-    register_rest_route,
+    parse_rest_query,
     rest_error_frame,
     rest_error_response,
     rest_response,
@@ -531,34 +531,23 @@ class A2AExtension(ServiceExtension):
                 headers=headers,
             )
 
+        @router.route("GET", rest_route("/tasks"), raw_query=True)
         async def rest_list_tasks(
-            params: dict[str, str],
-            headers: dict[bytes, bytes],
-            query: dict[str, str],
+            query_string: bytes,
+            headers: dict,
         ) -> Response:
-            del params
             return await self._guarded_rest(
-                lambda: self._rest_list_query(
-                    context_id=query.get("contextId"),
-                    status=query.get("status"),
-                    page_size=query.get("pageSize"),
-                    page_token=query.get("pageToken"),
-                    history_length=query.get("historyLength"),
-                    status_timestamp_after=query.get("statusTimestampAfter"),
-                    include_artifacts=query.get("includeArtifacts"),
-                    tenant=query.get("tenant"),
-                ),
+                lambda: self._rest_list_from_query(query_string),
                 headers,
             )
 
-        register_rest_route(router, "GET", rest_route("/tasks"), rest_list_tasks)
-
+        @router.route("GET", rest_route("/tasks/{task_id}"), raw_query=True)
         async def rest_get_task(
-            params: dict[str, str],
-            headers: dict[bytes, bytes],
-            query: dict[str, str],
+            task_id: str,
+            query_string: bytes,
+            headers: dict,
         ) -> Response | EventStream:
-            task_id, action = _task_action(params["task_id"])
+            task_id, action = _task_action(task_id)
             if action == "subscribe":
                 return await self._guarded_rest(
                     lambda: self._rest_subscribe(task_id), headers
@@ -570,14 +559,13 @@ class A2AExtension(ServiceExtension):
             return await self._guarded_rest(
                 lambda: self._rest_get_task(
                     task_id,
-                    _query_int(query.get("historyLength"), "historyLength"),
+                    _query_int(
+                        parse_rest_query(query_string).get("historyLength"),
+                        "historyLength",
+                    ),
                 ),
                 headers,
             )
-
-        register_rest_route(
-            router, "GET", rest_route("/tasks/{task_id}"), rest_get_task
-        )
 
         @router.route("POST", rest_route("/tasks/{task_id}"))
         async def rest_task_action(
@@ -749,6 +737,19 @@ class A2AExtension(ServiceExtension):
             include_artifacts=_query_bool(include_artifacts, "includeArtifacts"),
         )
         return await self._rest_list_tasks(request)
+
+    async def _rest_list_from_query(self, query_string: bytes) -> Response:
+        query = parse_rest_query(query_string)
+        return await self._rest_list_query(
+            context_id=query.get("contextId"),
+            status=query.get("status"),
+            page_size=query.get("pageSize"),
+            page_token=query.get("pageToken"),
+            history_length=query.get("historyLength"),
+            status_timestamp_after=query.get("statusTimestampAfter"),
+            include_artifacts=query.get("includeArtifacts"),
+            tenant=query.get("tenant"),
+        )
 
     async def _rest_cancel(self, task_id: str) -> Response:
         return rest_response(await self._cancel_task(task_id))
