@@ -547,23 +547,8 @@ class A2AExtension(ServiceExtension):
             query_string: bytes,
             headers: dict,
         ) -> Response | EventStream:
-            task_id, action = _task_action(task_id)
-            if action == "subscribe":
-                return await self._guarded_rest(
-                    lambda: self._rest_subscribe(task_id), headers
-                )
-            if action is not None:
-                return rest_error_response(
-                    A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
-                )
             return await self._guarded_rest(
-                lambda: self._rest_get_task(
-                    task_id,
-                    _query_int(
-                        parse_rest_query(query_string).get("historyLength"),
-                        "historyLength",
-                    ),
-                ),
+                lambda: self._rest_get_task_action(task_id, query_string),
                 headers,
             )
 
@@ -700,6 +685,20 @@ class A2AExtension(ServiceExtension):
     async def _rest_stream_send(self, data: dict[str, Any]) -> Response | EventStream:
         prepared = self._prepare_send(data)
         return EventStream(self._rest_stream_frames(self._execute_task(prepared, {})))
+
+    async def _rest_get_task_action(
+        self, task_reference: str, query_string: bytes
+    ) -> Response | EventStream:
+        query = parse_rest_query(query_string)
+        task_id, action = _task_action(task_reference)
+        if action == "subscribe":
+            return await self._rest_subscribe(task_id)
+        if action is not None:
+            raise A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
+        return await self._rest_get_task(
+            task_id,
+            _query_int(query.get("historyLength"), "historyLength"),
+        )
 
     async def _rest_get_task(
         self, task_id: str, history_length: int | None = None
