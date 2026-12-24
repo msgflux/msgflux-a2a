@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import parse_qsl
 
 import msgspec
 from msgflux.runtime.service.http import EventStream, Response
@@ -174,9 +175,71 @@ class RestRequest:
         await response.send(receive, send)
 
 
+_MAX_REST_QUERY_FIELDS = 64
+
+
+def parse_rest_query(scope: dict[str, Any]) -> dict[str, str]:
+    raw = scope.get("query_string", b"")
+    if not raw:
+        return {}
+    try:
+        pairs = parse_qsl(
+            raw.decode("latin-1"),
+            keep_blank_values=True,
+            errors="strict",
+            max_num_fields=_MAX_REST_QUERY_FIELDS,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        raise A2AError(INVALID_REQUEST, "Invalid query string") from error
+    query: dict[str, str] = {}
+    for name, value in pairs:
+        if name in query:
+            raise A2AError(INVALID_PARAMS, f"Duplicate query parameter {name!r}")
+        query[name] = value
+    return query
+
+
+class RestRoute:
+    """Route adapter that gives REST handlers access to the raw query string."""
+
+    def __init__(self, template: str, handler: Callable[..., Awaitable[Any]]) -> None:
+        self.template = template
+        self.handler = handler
+
+    async def call(self, scope, receive, params):
+        del receive
+        try:
+            query = parse_rest_query(scope)
+        except A2AError as error:
+            return rest_error_response(error)
+        return await self.handler(params, dict(scope["headers"]), query)
+
+
+def register_rest_route(router, method: str, template: str, handler) -> None:
+    """Register a REST route while preserving the host Router's tree."""
+    node = router
+    for segment in template.split("/")[1:]:
+        part = segment
+        if part.startswith("{"):
+            name = part[1:-1]
+            if node.parameter not in (None, name):
+                raise ValueError(f"Conflicting path parameters in {template}")
+            node.parameter = name
+            part = None
+        if part not in node.children:
+            node.children[part] = type(router)()
+        node = node.children[part]
+    if method in node.methods:
+        raise ValueError(f"Duplicate route {method} {template}")
+    node.methods[method] = RestRoute(template, handler)
+
+
 __all__ = [
     "REST_HEADERS",
     "RestRequest",
+    "RestRoute",
+    "parse_rest_query",
+    "register_rest_route",
     "rest_error_frame",
     "rest_error_payload",
     "rest_error_response",

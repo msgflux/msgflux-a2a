@@ -362,6 +362,32 @@ async def test_rest_decode_errors_use_a2a_envelope():
             assert query_error["status"] == "INVALID_ARGUMENT"
             assert query_error["details"][0]["reason"] == "INVALID_PARAMS"
 
+            duplicate_query = await http.get(
+                f"{base}/tasks",
+                params=[("pageSize", "1"), ("pageSize", "2")],
+            )
+            assert duplicate_query.status_code == 400
+            assert duplicate_query.headers["content-type"].startswith(
+                "application/a2a+json"
+            )
+            duplicate_error = duplicate_query.json()["error"]
+            assert duplicate_error["code"] == 400
+            assert duplicate_error["status"] == "INVALID_ARGUMENT"
+            assert duplicate_error["details"][0]["reason"] == "INVALID_PARAMS"
+
+            duplicate_history = await http.get(
+                f"{base}/tasks/missing",
+                params=[("historyLength", "1"), ("historyLength", "2")],
+            )
+            assert duplicate_history.status_code == 400
+            assert duplicate_history.headers["content-type"].startswith(
+                "application/a2a+json"
+            )
+            assert (
+                duplicate_history.json()["error"]["details"][0]["reason"]
+                == "INVALID_PARAMS"
+            )
+
             bad_history = await http.get(
                 f"{base}/tasks/missing",
                 params={"historyLength": "abc"},
