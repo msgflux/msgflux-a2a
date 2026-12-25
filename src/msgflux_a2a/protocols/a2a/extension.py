@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import msgspec
@@ -15,9 +16,15 @@ from msgflux.runtime.service import (
     ServiceRecoveryRequiredError,
 )
 from msgflux.runtime.service.extensions import ServiceExtension
-from msgflux.runtime.service.http import EventStream, Response
+from msgflux.runtime.service.http import (
+    PUBLIC_ROUTE_AUTH,
+    AuthIdentity,
+    EventStream,
+    Response,
+)
 from msgflux.utils.time import parse_utc_timestamp, utc_now_isoformat
 
+from msgflux_a2a.protocols.a2a.auth import HarnessTokenAuth
 from msgflux_a2a.protocols.a2a.codec import (
     JsonRpcRequest,
     encode_json,
@@ -124,6 +131,55 @@ def _query_bool(value: str | None, name: str) -> bool | None:
     raise A2AError(INVALID_PARAMS, f"`{name}` must be a boolean")
 
 
+def _require_persistent_store_path(store_path: str | None) -> None:
+    if store_path is None:
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+    if isinstance(store_path, str) and not store_path.strip():
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+    if str(store_path).strip() == ":memory:":
+        raise ValueError(
+            "`store_path` must be a persistent SQLite file when `tokens` is configured"
+        )
+
+
+def _validate_public_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("`public_url` must be a non-empty HTTP(S) URL")
+    if any(character.isspace() for character in value):
+        raise ValueError("`public_url` must not contain whitespace")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("`public_url` must be a valid HTTP(S) URL") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and port == 0)
+    ):
+        raise ValueError(
+            "`public_url` must be an absolute HTTP(S) URL without credentials, "
+            "query, or fragment"
+        )
+    if parsed.scheme == "http" and parsed.hostname.lower() not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }:
+        raise ValueError("`public_url` must use HTTPS for non-loopback hosts")
+    return value.rstrip("/")
+
+
 def _convert_params(params: dict[str, Any] | None, type_: Any) -> Any:
     try:
         return msgspec.convert(params or {}, type=type_, strict=False)
@@ -170,6 +226,7 @@ class _PreparedMessage(msgspec.Struct):
     task_id: str
     request_id: str
     thread_id: str
+    principal: str
     existing: TaskRecord | None = None
 
 
@@ -194,6 +251,8 @@ class A2AExtension(ServiceExtension):
         version: str = "0.1.0",
         public_url: str | None = None,
         skills: list[dict[str, Any]] | None = None,
+        tokens: dict[str, str] | None = None,
+        public_card: bool = True,
     ) -> None:
         self.name = "a2a"
         if not isinstance(rpc_path, str) or not rpc_path.startswith("/"):
@@ -209,8 +268,14 @@ class A2AExtension(ServiceExtension):
         self.display_name = name
         self.description = description
         self.version = version
-        self.public_url = public_url
+        self.public_url = _validate_public_url(public_url)
         self.skills = skills
+        if not isinstance(public_card, bool):
+            raise TypeError("`public_card` must be a boolean")
+        self._token_auth = HarnessTokenAuth(tokens) if tokens is not None else None
+        if self._token_auth is not None:
+            _require_persistent_store_path(store_path)
+        self.public_card = public_card
         self.service = None
         self._store: SQLiteTaskStore | None = None
         self._finalizers: dict[str, asyncio.Task[Task]] = {}
@@ -359,7 +424,7 @@ class A2AExtension(ServiceExtension):
             receipt = await self._read_receipt(record)
             if receipt is None or receipt.status in {"accepted", "running"}:
                 raise
-        latest = self._store_instance().get(record.task.id)
+        latest = self._store_instance().get(record.task.id, principal=record.principal)
         if latest is not None and latest.task.status.state in TERMINAL_TASK_STATES:
             return latest.task
         if latest is not None:
@@ -387,6 +452,7 @@ class A2AExtension(ServiceExtension):
             thread_id=record.thread_id,
             run_id=record.run_id,
             request_id=record.request_id,
+            principal=record.principal,
         )
         return final_task
 
@@ -404,7 +470,9 @@ class A2AExtension(ServiceExtension):
                     record.task.id,
                     exc_info=True,
                 )
-            updated = self._store_instance().get(record.task.id)
+            updated = self._store_instance().get(
+                record.task.id, principal=record.principal
+            )
             if updated is not None:
                 return updated
         return record
@@ -472,13 +540,25 @@ class A2AExtension(ServiceExtension):
                 push_notifications=False,
                 extended_agent_card=False,
             ),
+            security_schemes={
+                "bearerAuth": {"httpAuthSecurityScheme": {"scheme": "Bearer"}}
+            },
+            security_requirements=[{"schemes": {"bearerAuth": {"list": []}}}],
             default_input_modes=["text/plain"],
             default_output_modes=["text/plain"],
             skills=skills,
         )
 
     def register_http(self, router) -> None:  # noqa: C901
-        @router.route("GET", AGENT_CARD_WELL_KNOWN_PATH)
+        def protected_route(method: str, path: str, **kwargs):
+            if self._token_auth is not None:
+                kwargs["auth"] = self._token_auth
+            return router.route(method, path, **kwargs)
+
+        card_auth = PUBLIC_ROUTE_AUTH if self.public_card else self._token_auth
+        card_kwargs = {"auth": card_auth} if card_auth is not None else {}
+
+        @router.route("GET", AGENT_CARD_WELL_KNOWN_PATH, **card_kwargs)
         async def agent_card(headers: dict) -> Response:
             card = self._build_card(headers)
             return Response(
@@ -486,13 +566,17 @@ class A2AExtension(ServiceExtension):
                 headers=((b"cache-control", b"no-cache"),),
             )
 
-        @router.route("POST", self.rpc_path)
-        async def rpc(data: JsonRpcRequest, headers: dict) -> Response | EventStream:
+        @protected_route("POST", self.rpc_path)
+        async def rpc(
+            data: JsonRpcRequest,
+            headers: dict,
+            identity: AuthIdentity,
+        ) -> Response | EventStream:
             version_error = self._version_error(headers)
             if version_error is not None:
                 return Response(encode_json(rpc_error(data.id, version_error)))
             try:
-                return await self._dispatch_rpc(data)
+                return await self._dispatch_rpc(data, identity)
             except A2AError as error:
                 return Response(encode_json(rpc_error(data.id, error)))
             except Exception:
@@ -511,65 +595,79 @@ class A2AExtension(ServiceExtension):
         def rest_route(suffix: str) -> str:
             return (prefix or "") + suffix
 
-        @router.route("POST", rest_route("/message:send"))
-        async def rest_send(headers: dict) -> Response | RestRequest:
+        @protected_route("POST", rest_route("/message:send"))
+        async def rest_send(
+            headers: dict,
+            identity: AuthIdentity,
+        ) -> Response | RestRequest:
             error = self._version_error(headers)
             if error is not None:
                 return rest_error_response(error)
             return RestRequest(
-                lambda data: self._guarded_rest(lambda: self._rest_send(data)),
+                lambda data: self._guarded_rest(
+                    lambda: self._rest_send(data, identity)
+                ),
                 headers=headers,
             )
 
-        @router.route("POST", rest_route("/message:stream"))
-        async def rest_stream(headers: dict) -> Response | RestRequest:
+        @protected_route("POST", rest_route("/message:stream"))
+        async def rest_stream(
+            headers: dict,
+            identity: AuthIdentity,
+        ) -> Response | RestRequest:
             error = self._version_error(headers)
             if error is not None:
                 return rest_error_response(error)
             return RestRequest(
-                lambda data: self._guarded_rest(lambda: self._rest_stream_send(data)),
+                lambda data: self._guarded_rest(
+                    lambda: self._rest_stream_send(data, identity)
+                ),
                 headers=headers,
             )
 
-        @router.route("GET", rest_route("/tasks"), raw_query=True)
+        @protected_route("GET", rest_route("/tasks"), raw_query=True)
         async def rest_list_tasks(
             query_string: bytes,
             headers: dict,
+            identity: AuthIdentity,
         ) -> Response:
             return await self._guarded_rest(
-                lambda: self._rest_list_from_query(query_string),
+                lambda: self._rest_list_from_query(query_string, identity),
                 headers,
             )
 
-        @router.route("GET", rest_route("/tasks/{task_id}"), raw_query=True)
+        @protected_route("GET", rest_route("/tasks/{task_id}"), raw_query=True)
         async def rest_get_task(
             task_id: str,
             query_string: bytes,
             headers: dict,
+            identity: AuthIdentity,
         ) -> Response | EventStream:
             return await self._guarded_rest(
-                lambda: self._rest_get_task_action(task_id, query_string),
+                lambda: self._rest_get_task_action(task_id, query_string, identity),
                 headers,
             )
 
-        @router.route("POST", rest_route("/tasks/{task_id}"))
+        @protected_route("POST", rest_route("/tasks/{task_id}"))
         async def rest_task_action(
-            task_id: str, headers: dict
+            task_id: str,
+            headers: dict,
+            identity: AuthIdentity,
         ) -> Response | EventStream:
             task_id, action = _task_action(task_id)
             if action == "cancel":
                 return await self._guarded_rest(
-                    lambda: self._rest_cancel(task_id), headers
+                    lambda: self._rest_cancel(task_id, identity), headers
                 )
             if action == "subscribe":
                 return await self._guarded_rest(
-                    lambda: self._rest_subscribe(task_id), headers
+                    lambda: self._rest_subscribe(task_id, identity), headers
                 )
             return rest_error_response(
                 A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
             )
 
-        @router.route("POST", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
+        @protected_route("POST", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
         async def rest_create_push(task_id: str, headers: dict) -> Response:
             del task_id
             return self._rest_fixed_error(
@@ -580,7 +678,7 @@ class A2AExtension(ServiceExtension):
                 headers,
             )
 
-        @router.route("GET", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
+        @protected_route("GET", rest_route("/tasks/{task_id}/pushNotificationConfigs"))
         async def rest_list_push(task_id: str, headers: dict) -> Response:
             del task_id
             return self._rest_fixed_error(
@@ -591,7 +689,7 @@ class A2AExtension(ServiceExtension):
                 headers,
             )
 
-        @router.route(
+        @protected_route(
             "GET", rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}")
         )
         async def rest_get_push(
@@ -606,7 +704,7 @@ class A2AExtension(ServiceExtension):
                 headers,
             )
 
-        @router.route(
+        @protected_route(
             "DELETE",
             rest_route("/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
         )
@@ -622,7 +720,7 @@ class A2AExtension(ServiceExtension):
                 headers,
             )
 
-        @router.route("GET", rest_route("/extendedAgentCard"))
+        @protected_route("GET", rest_route("/extendedAgentCard"))
         async def rest_extended_card(headers: dict) -> Response:
             return self._rest_fixed_error(
                 A2AError(
@@ -675,43 +773,56 @@ class A2AExtension(ServiceExtension):
                 A2AError(INTERNAL_ERROR, "Internal error"),
             )
 
-    async def _rest_send(self, data: dict[str, Any]) -> Response:
-        prepared = self._prepare_send(data)
+    async def _rest_send(
+        self, data: dict[str, Any], identity: AuthIdentity
+    ) -> Response:
+        prepared = self._prepare_send(data, identity.id)
         final: dict[str, Any] = {}
         async for _event in self._execute_task(prepared, final):
             pass
         return rest_response(SendMessageResponse(task=final["task"]))
 
-    async def _rest_stream_send(self, data: dict[str, Any]) -> Response | EventStream:
-        prepared = self._prepare_send(data)
+    async def _rest_stream_send(
+        self, data: dict[str, Any], identity: AuthIdentity
+    ) -> Response | EventStream:
+        prepared = self._prepare_send(data, identity.id)
         return EventStream(self._rest_stream_frames(self._execute_task(prepared, {})))
 
     async def _rest_get_task_action(
-        self, task_reference: str, query_string: bytes
+        self,
+        task_reference: str,
+        query_string: bytes,
+        identity: AuthIdentity,
     ) -> Response | EventStream:
         query = parse_rest_query(query_string)
         task_id, action = _task_action(task_reference)
         if action == "subscribe":
-            return await self._rest_subscribe(task_id)
+            return await self._rest_subscribe(task_id, identity)
         if action is not None:
             raise A2AError(INVALID_PARAMS, f"Unsupported task action {action!r}")
         return await self._rest_get_task(
             task_id,
             _query_int(query.get("historyLength"), "historyLength"),
+            identity,
         )
 
     async def _rest_get_task(
-        self, task_id: str, history_length: int | None = None
+        self,
+        task_id: str,
+        history_length: int | None,
+        identity: AuthIdentity,
     ) -> Response:
-        record = self._store_instance().get(task_id)
+        record = self._store_instance().get(task_id, principal=identity.id)
         if record is None:
             raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
         record = await self._reconcile_task(record)
         task = _project_task(record.task, history_length=history_length)
         return rest_response(task)
 
-    async def _rest_list_tasks(self, request: ListTasksRequest) -> Response:
-        return rest_response(await self._list_tasks(request))
+    async def _rest_list_tasks(
+        self, request: ListTasksRequest, identity: AuthIdentity
+    ) -> Response:
+        return rest_response(await self._list_tasks(request, identity.id))
 
     async def _rest_list_query(
         self,
@@ -724,6 +835,7 @@ class A2AExtension(ServiceExtension):
         status_timestamp_after: str | None,
         include_artifacts: str | None,
         tenant: str | None,
+        identity: AuthIdentity,
     ) -> Response:
         request = ListTasksRequest(
             tenant=tenant,
@@ -735,9 +847,11 @@ class A2AExtension(ServiceExtension):
             status_timestamp_after=status_timestamp_after,
             include_artifacts=_query_bool(include_artifacts, "includeArtifacts"),
         )
-        return await self._rest_list_tasks(request)
+        return await self._rest_list_tasks(request, identity)
 
-    async def _rest_list_from_query(self, query_string: bytes) -> Response:
+    async def _rest_list_from_query(
+        self, query_string: bytes, identity: AuthIdentity
+    ) -> Response:
         query = parse_rest_query(query_string)
         return await self._rest_list_query(
             context_id=query.get("contextId"),
@@ -748,13 +862,16 @@ class A2AExtension(ServiceExtension):
             status_timestamp_after=query.get("statusTimestampAfter"),
             include_artifacts=query.get("includeArtifacts"),
             tenant=query.get("tenant"),
+            identity=identity,
         )
 
-    async def _rest_cancel(self, task_id: str) -> Response:
-        return rest_response(await self._cancel_task(task_id))
+    async def _rest_cancel(self, task_id: str, identity: AuthIdentity) -> Response:
+        return rest_response(await self._cancel_task(task_id, identity.id))
 
-    async def _rest_subscribe(self, task_id: str) -> Response | EventStream:
-        record = self._store_instance().get(task_id)
+    async def _rest_subscribe(
+        self, task_id: str, identity: AuthIdentity
+    ) -> Response | EventStream:
+        record = self._store_instance().get(task_id, principal=identity.id)
         if record is None:
             raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
         record = await self._reconcile_task(record)
@@ -773,14 +890,15 @@ class A2AExtension(ServiceExtension):
             yield rest_error_frame(A2AError(INTERNAL_ERROR, "Internal error"))
 
     async def _dispatch_rpc(  # noqa: C901
-        self, data: JsonRpcRequest
+        self, data: JsonRpcRequest, identity: AuthIdentity
     ) -> Response | EventStream:
         if data.jsonrpc != "2.0":
             raise A2AError(INVALID_REQUEST, "jsonrpc must be '2.0'")
         method = data.method
         params = data.params or {}
+        principal = identity.id
         if method == "SendMessage":
-            prepared = self._prepare_send(params)
+            prepared = self._prepare_send(params, principal)
             final: dict[str, Any] = {}
             async for _event in self._execute_task(prepared, final):
                 pass
@@ -788,11 +906,11 @@ class A2AExtension(ServiceExtension):
             result = SendMessageResponse(task=task)
             return Response(encode_json(rpc_result(data.id, result)))
         if method == "SendStreamingMessage":
-            prepared = self._prepare_send(params)
+            prepared = self._prepare_send(params, principal)
             return EventStream(self._stream_send_rpc(prepared, data.id))
         if method == "GetTask":
             request = _convert_params(params, GetTaskRequest)
-            record = self._store_instance().get(request.id)
+            record = self._store_instance().get(request.id, principal=principal)
             if record is None:
                 raise A2AError(TASK_NOT_FOUND, f"Task {request.id!r} not found")
             record = await self._reconcile_task(record)
@@ -800,15 +918,15 @@ class A2AExtension(ServiceExtension):
             return Response(encode_json(rpc_result(data.id, task)))
         if method == "ListTasks":
             request = _convert_params(params, ListTasksRequest)
-            response = await self._list_tasks(request)
+            response = await self._list_tasks(request, principal)
             return Response(encode_json(rpc_result(data.id, response)))
         if method == "CancelTask":
             request = _convert_params(params, CancelTaskRequest)
-            task = await self._cancel_task(request.id)
+            task = await self._cancel_task(request.id, principal)
             return Response(encode_json(rpc_result(data.id, task)))
         if method == "SubscribeToTask":
             request = _convert_params(params, SubscribeToTaskRequest)
-            record = self._store_instance().get(request.id)
+            record = self._store_instance().get(request.id, principal=principal)
             if record is None:
                 raise A2AError(TASK_NOT_FOUND, f"Task {request.id!r} not found")
             return EventStream(self._stream_subscribe_rpc(record, data.id))
@@ -845,7 +963,9 @@ class A2AExtension(ServiceExtension):
                     "`messageId` was already used with different message content",
                 )
 
-    def _prepare_send(self, params: dict[str, Any]) -> _PreparedMessage:  # noqa: C901
+    def _prepare_send(  # noqa: C901
+        self, params: dict[str, Any], principal: str
+    ) -> _PreparedMessage:
         request = _convert_params(params, SendMessageRequest)
         message = request.message
         if not message.parts:
@@ -861,7 +981,7 @@ class A2AExtension(ServiceExtension):
             raise A2AError(INVALID_PARAMS, "Message must contain non-empty text")
         request_id = message.message_id or uuid4().hex
         if message.task_id:
-            record = self._store_instance().get(message.task_id)
+            record = self._store_instance().get(message.task_id, principal=principal)
             if record is None:
                 raise A2AError(TASK_NOT_FOUND, f"Task {message.task_id!r} not found")
             if record.task.status.state in TERMINAL_TASK_STATES:
@@ -874,14 +994,22 @@ class A2AExtension(ServiceExtension):
         if message.context_id:
             context_id = message.context_id
             thread_id = self._thread_id(context_id)
-            existing = self._store_instance().get_by_request(thread_id, request_id)
+            if not self._store_instance().claim_context(context_id, principal):
+                raise A2AError(INVALID_PARAMS, "Context is not available")
+            existing = self._store_instance().get_by_request(
+                thread_id, request_id, principal=principal
+            )
         else:
-            existing = self._store_instance().get_by_request_id(request_id)
+            existing = self._store_instance().get_by_request_id(
+                request_id, principal=principal
+            )
             if existing is not None:
                 context_id = existing.task.context_id
                 thread_id = existing.thread_id
             else:
                 context_id = uuid4().hex
+                while not self._store_instance().claim_context(context_id, principal):
+                    context_id = uuid4().hex
                 thread_id = self._thread_id(context_id)
         task_id = message.task_id or uuid4().hex
         if existing is not None:
@@ -894,6 +1022,7 @@ class A2AExtension(ServiceExtension):
             task_id=task_id,
             request_id=request_id,
             thread_id=thread_id,
+            principal=principal,
             existing=existing,
         )
 
@@ -947,6 +1076,7 @@ class A2AExtension(ServiceExtension):
                 run_id=receipt.run_id,
                 request_id=prepared.request_id,
                 request_text=prepared.text,
+                principal=prepared.principal,
             )
             self._ensure_finalizer(record)
             yield StreamResponse(task=initial_task)
@@ -1073,7 +1203,7 @@ class A2AExtension(ServiceExtension):
             final_task = await asyncio.shield(finalizer)
         except Exception:
             logger.exception("A2A task finalization failed for %s", task_id)
-            latest = self._store_instance().get(task_id)
+            latest = self._store_instance().get(task_id, principal=record.principal)
             if latest is None:
                 raise
             final_task = latest.task
@@ -1183,8 +1313,8 @@ class A2AExtension(ServiceExtension):
                 event="error",
             )
 
-    async def _cancel_task(self, task_id: str) -> Task:
-        record = self._store_instance().get(task_id)
+    async def _cancel_task(self, task_id: str, principal: str) -> Task:
+        record = self._store_instance().get(task_id, principal=principal)
         if record is None:
             raise A2AError(TASK_NOT_FOUND, f"Task {task_id!r} not found")
         record = await self._reconcile_task(record)
@@ -1216,6 +1346,7 @@ class A2AExtension(ServiceExtension):
                 thread_id=record.thread_id,
                 run_id=record.run_id,
                 request_id=record.request_id,
+                principal=record.principal,
             )
         if canceled.status.state not in TERMINAL_TASK_STATES:
             status_message = new_text_message(
@@ -1241,14 +1372,15 @@ class A2AExtension(ServiceExtension):
                 thread_id=record.thread_id,
                 run_id=record.run_id,
                 request_id=record.request_id,
+                principal=record.principal,
             )
         return canceled
 
     async def _list_tasks(  # noqa: C901
-        self, request: ListTasksRequest
+        self, request: ListTasksRequest, principal: str
     ) -> ListTasksResponse:
         records = []
-        for record in self._store_instance().list_records():
+        for record in self._store_instance().list_records(principal=principal):
             if record.task.status.state in SETTLED_TASK_STATES:
                 records.append(record)
             else:
