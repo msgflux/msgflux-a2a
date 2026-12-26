@@ -13,7 +13,7 @@ authors = [
     { name = "msgflux", email = "vilson@msgflux.com" },
 ]
 dependencies = [
-    "msgflux>=1.0.0rc8",
+    "msgflux[service]>=1.0.0rc8",
 ]
 
 [project.entry-points."msgflux.service_extensions"]
@@ -24,16 +24,19 @@ Homepage = "https://github.com/msgflux/msgflux-a2a"
 Repository = "https://github.com/msgflux/msgflux-a2a"
 
 [tool.hatch.version]
-path = "src/msgflux_a2a/__init__.py"
+path = "src/msgflux_a2a/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/msgflux_a2a"]
 
 [dependency-groups]
 dev = [
+    "packaging>=24.0",
     "pytest>=8.4.1",
     "pytest-asyncio>=1.1.0",
+    "pytest-cov>=6.2.1",
     "ruff==0.15.16",
+    "twine>=6.0.1",
 ]
 
 [tool.pytest.ini_options]

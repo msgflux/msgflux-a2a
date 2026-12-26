@@ -8,3 +8,6 @@ build/
 *.egg-info/
 *.sqlite3
 *.db
+.coverage
+coverage.xml
+.msgflux/

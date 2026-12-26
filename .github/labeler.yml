@@ -1,0 +1,40 @@
+# Configuration for labeler action
+# https://github.com/actions/labeler
+
+# Source
+core:
+  - changed-files:
+    - any-glob-to-any-file: 'src/msgflux_a2a/**'
+
+# Protocols
+protocols:
+  - changed-files:
+    - any-glob-to-any-file: 'src/msgflux_a2a/protocols/**'
+
+# Tests
+tests:
+  - changed-files:
+    - any-glob-to-any-file: 'tests/**'
+
+# Documentation
+documentation:
+  - changed-files:
+    - any-glob-to-any-file:
+      - '**/*.md'
+      - 'docs/**'
+
+# CI/CD
+ci:
+  - changed-files:
+    - any-glob-to-any-file:
+      - '.github/workflows/**'
+      - '.github/dependabot.yml'
+      - '.github/labeler.yml'
+
+# Dependencies
+dependencies:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.pre-commit-config.yaml'

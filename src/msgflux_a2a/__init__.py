@@ -1,7 +1,5 @@
 """A2A protocol integration for msgflux."""
 
-__version__ = "0.1.0"
-
 from msgflux_a2a.protocols.a2a import (
     AGENT_CARD_WELL_KNOWN_PATH,
     A2AAgent,
@@ -30,6 +28,7 @@ from msgflux_a2a.protocols.a2a import (
     new_text_message,
     new_text_part,
 )
+from msgflux_a2a.version import __version__
 
 __all__ = [
     "AGENT_CARD_WELL_KNOWN_PATH",
