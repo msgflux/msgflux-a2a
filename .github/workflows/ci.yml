@@ -63,7 +63,7 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} pytest -v --cov=src/msgflux_a2a --cov-report=xml --cov-report=term
 
       - name: Upload coverage
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7
         if: matrix.python-version == '3.12'
         with:
           file: ./coverage.xml
